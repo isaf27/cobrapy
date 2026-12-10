@@ -163,8 +163,8 @@ def add_loopless(
                 model.problem, s_int, directions_int, zero_cutoff=zero_cutoff
             ).T
         if flux_threshold is None:
-            # Reactions outside of the nullspace cannot be part of a loop.
-            # With `flux_threshold` they still get their directional indicators.
+            # Reactions outside of the nullspace cannot be part of a loop and need no
+            # indicator. With `flux_threshold`, indicators also enforce the threshold.
             in_nullspace = (np.abs(n_int) > zero_cutoff).any(axis=0)
             n_int = n_int[:, in_nullspace]
             constrained_reactions = [
