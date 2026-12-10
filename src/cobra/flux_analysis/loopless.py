@@ -157,19 +157,20 @@ def add_loopless(
     else:
         if method == "original":
             n_int = nullspace(s_int).T
+            if reactions is None:
+                # Reactions outside of the nullspace cannot be part of a loop.
+                in_nullspace = (np.abs(n_int) > zero_cutoff).any(axis=0)
+                n_int = n_int[:, in_nullspace]
+                constrained_reactions = [
+                    rxn
+                    for rxn, keep in zip(constrained_reactions, in_nullspace)
+                    if keep
+                ]
         else:
             directions_int = np.sign([rxn.bounds for rxn in constrained_reactions])
             n_int = nullspace_fast_snp(
                 model.problem, s_int, directions_int, zero_cutoff=zero_cutoff
             ).T
-        if flux_threshold is None:
-            # Reactions outside of the nullspace cannot be part of a loop and need no
-            # indicator. With `flux_threshold`, indicators also enforce the threshold.
-            in_nullspace = (np.abs(n_int) > zero_cutoff).any(axis=0)
-            n_int = n_int[:, in_nullspace]
-            constrained_reactions = [
-                rxn for rxn, keep in zip(constrained_reactions, in_nullspace) if keep
-            ]
         energies = add_nullspace_energies(
             model, constrained_reactions, n_int, zero_cutoff
         )

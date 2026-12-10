@@ -174,6 +174,18 @@ def test_add_loopless_empty_internal_selection(
     assert list(ll_test_model.constraints) == constraints
 
 
+@pytest.mark.parametrize("method", ["fastSNP", "potentials", "original"])
+def test_add_loopless_given_reactions(ll_test_model: Model, method: str) -> None:
+    """Every given reaction gets an indicator, also if it cannot be in a loop."""
+    expected_objective = ll_test_model.slim_optimize()
+
+    add_loopless(ll_test_model, method=method, reactions=["v1", "v2"])
+
+    assert "indicator_v1" in ll_test_model.variables
+    assert "indicator_v2" in ll_test_model.variables
+    assert ll_test_model.slim_optimize() == pytest.approx(expected_objective)
+
+
 def test_add_loopless_all_blocked(ll_test_model: Model) -> None:
     """Reactions fixed to zero have no feasible cyclic directions."""
     for reaction in ll_test_model.reactions:
