@@ -340,8 +340,7 @@ def loopless_fva_iter(
     if current is None:
         return None
 
-    # Boundary reactions cannot be part of cycles, but their full solutions
-    # can still contain cycles elsewhere in the model.
+    # boundary reactions can not be part of cycles, but the rest of a solution can
     if reaction.boundary and not solution:
         return current
 
