@@ -1,4 +1,4 @@
-"""Provide the loopless parts of flux variability analysis."""
+"""Helper functions and classes for loopless flux variability analysis."""
 
 from functools import partial
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple

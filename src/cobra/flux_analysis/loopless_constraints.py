@@ -1,4 +1,4 @@
-"""Provide the building blocks of the loopless MILP formulations."""
+"""Helper functions for the loopless MILP formulations."""
 
 from typing import TYPE_CHECKING, Dict, List, Tuple
 
