@@ -15,10 +15,7 @@ if TYPE_CHECKING:
 def _add_constraints(
     model: "Model", constraints: List[Tuple["Constraint", Dict["Variable", float]]]
 ) -> None:
-    """Add constraints to the model and set their linear coefficients.
-
-    This is faster than creating the constraints from symbolic expressions.
-    """
+    """Add constraints to the model and set their linear coefficients."""
     model.add_cons_vars([constraint for constraint, _ in constraints])
     model.solver.update()
     for constraint, coefficients in constraints:
