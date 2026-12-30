@@ -93,3 +93,14 @@ def test_find_blocked_reactions_loop_only(ll_test_model: Model, loopless: str) -
     assert loopless_result == ["v3"]
     assert loopless_result.forward_blocked == ["v3"]
     assert set(loopless_result.reverse_blocked) == {"EX_A", "DM_C", "v1", "v2", "v3"}
+
+
+@pytest.mark.parametrize("loopless", ["fastSNP", "potentials"])
+def test_find_blocked_reactions_forced_cycle(
+    ll_test_model: Model, loopless: str
+) -> None:
+    """A forced cycle makes the loopless problem infeasible."""
+    ll_test_model.reactions.v3.lower_bound = 1
+    with pytest.raises(Infeasible):
+        find_blocked_reactions(ll_test_model, loopless=loopless, processes=1)
+    assert ll_test_model.slim_optimize(error_value=None) == pytest.approx(999)

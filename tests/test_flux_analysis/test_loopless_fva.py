@@ -4,21 +4,23 @@ from cobra import Model
 from cobra.flux_analysis import find_cyclic_reactions
 from cobra.flux_analysis.loopless_fva import (
     ClippedFluxScreening,
-    requires_loopless_for_all,
+    fva_requires_loopless_for_all_directions,
 )
 
 
-def test_requires_loopless_for_all(ll_test_model: Model) -> None:
+def test_cycle_removal_with_a_lower_bound(ll_test_model: Model) -> None:
     """Only constraints that cycle removal can violate require the MILP."""
     cyclic_reactions, cyclic_directions = find_cyclic_reactions(ll_test_model)
-    assert not requires_loopless_for_all(
+    assert not fva_requires_loopless_for_all_directions(
         ll_test_model, cyclic_reactions, cyclic_directions
     )
 
     v1 = ll_test_model.reactions.v1
     minimum_flux = ll_test_model.problem.Constraint(v1.forward_variable, lb=1)
     ll_test_model.add_cons_vars([minimum_flux])
-    assert requires_loopless_for_all(ll_test_model, cyclic_reactions, cyclic_directions)
+    assert fva_requires_loopless_for_all_directions(
+        ll_test_model, cyclic_reactions, cyclic_directions
+    )
 
 
 def test_clipped_flux_screening(ll_test_model: Model) -> None:

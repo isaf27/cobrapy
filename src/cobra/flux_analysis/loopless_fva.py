@@ -1,11 +1,10 @@
 """Helper functions and classes for loopless flux variability analysis."""
 
 from functools import partial
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
-from warnings import warn
+from typing import TYPE_CHECKING, Dict, List, Tuple
 
 import optlang
-from optlang.symbolics import Zero, add
+from optlang.symbolics import Zero
 
 from ..util import get_context
 from ..util import solver as sutil
@@ -16,7 +15,7 @@ if TYPE_CHECKING:
     from cobra import Model
 
 
-def _is_mass_balance(
+def _matches_metabolite_stoichiometry(
     model: "Model",
     constraint: "optlang.interface.Constraint",
     coefficients: Dict["optlang.interface.Variable", float],
@@ -37,18 +36,33 @@ def _is_mass_balance(
     return coefficients == expected
 
 
-def requires_loopless_for_all(
+def fva_requires_loopless_for_all_directions(
     model: "Model",
     cyclic_reactions: List[str],
     cyclic_directions: List[Tuple[bool, bool]],
 ) -> bool:
-    """Check whether non-cyclic directions need the loopless constraints too.
+    """Decide whether FVA must use loopless constraints for every direction.
 
-    Removing a cycle from a flux distribution decreases the variables of cyclic
-    directions and keeps all others, which preserves the mass balances. The
-    optimum of a non-cyclic direction is therefore the same with and without
-    loopless constraints, unless decreasing these variables can violate another
-    constraint of the model.
+    Removing a cycle decreases the flux variables in its directions. This
+    preserves the mass balances and leaves fluxes in non-cyclic directions
+    unchanged. Check whether a variable bound, a variable type or another
+    constraint could prevent this reduction.
+
+    Parameters
+    ----------
+    model : cobra.Model
+        Model with the objective and total flux bounds used for FVA.
+    cyclic_reactions : list of str
+        Reaction IDs returned by `find_cyclic_reactions`.
+    cyclic_directions : list of tuple of bool
+        For each reaction, whether its reverse and forward directions can
+        participate in a cycle, in that order.
+
+    Returns
+    -------
+    bool
+        False if cycles can safely be removed after optimizing a non-cyclic
+        direction. True if this cannot be guaranteed.
     """
     cyclic_variables = set()
     for reaction_id, directions in zip(cyclic_reactions, cyclic_directions):
@@ -72,12 +86,12 @@ def requires_loopless_for_all(
         if constraint.indicator_variable is not None or not constraint.is_Linear:
             return True
         coefficients = constraint.get_linear_coefficients(constraint.variables)
-        affected = cyclic_variables.intersection(coefficients)
-        if not affected or _is_mass_balance(model, constraint, coefficients):
+        cyclic_terms = cyclic_variables.intersection(coefficients)
+        if not cyclic_terms or _matches_metabolite_stoichiometry(
+            model, constraint, coefficients
+        ):
             continue
-        # Decreasing a variable lowers the constraint expression if its
-        # coefficient is positive and raises it otherwise.
-        for variable in affected:
+        for variable in cyclic_terms:
             coefficient = coefficients[variable]
             if (constraint.lb is not None and coefficient > 0) or (
                 constraint.ub is not None and coefficient < 0
@@ -87,81 +101,13 @@ def requires_loopless_for_all(
     return False
 
 
-def _total_flux(model: "Model") -> "optlang.symbolics.Basic":
-    """Return the sum of the forward and reverse variables of all reactions."""
-    return add(
-        [
-            variable
-            for reaction in model.reactions
-            for variable in (reaction.forward_variable, reaction.reverse_variable)
-        ]
-    )
-
-
-def create_loopless_model(
+def copy_with_loopless_constraints(
     model: "Model", method: str, cyclic_reactions: List[str]
 ) -> "Model":
-    """Return a copy of the model with loopless constraints.
-
-    Without cyclic reactions, no constraints are needed and the model itself
-    is returned.
-    """
-    if not cyclic_reactions:
-        return model
+    """Copy the model and constrain cycles among the given reactions."""
     loopless_model = model.copy()
     add_loopless(loopless_model, method=method, reactions=cyclic_reactions)
     return loopless_model
-
-
-def add_loopless_objective_bounds(
-    model: "Model",
-    loopless_model: "Model",
-    fraction_of_optimum: Optional[float],
-    pfba_factor: Optional[float],
-) -> None:
-    """Bound the objective and the total flux of both models by loopless optima.
-
-    Both optima are computed with `loopless_model`. The total flux is
-    minimized after the objective has been bounded.
-    """
-    models = [model] if model is loopless_model else [model, loopless_model]
-    if fraction_of_optimum is not None:
-        optimum = loopless_model.slim_optimize(
-            error_value=None,
-            message="There is no optimal solution for the chosen loopless objective!",
-        )
-        bound = fraction_of_optimum * optimum
-        for bounded_model in models:
-            maximize = bounded_model.objective.direction == "max"
-            bounded_model.add_cons_vars(
-                [
-                    bounded_model.problem.Constraint(
-                        bounded_model.objective.expression,
-                        lb=bound if maximize else None,
-                        ub=None if maximize else bound,
-                        name="fva_old_objective_constraint",
-                    )
-                ]
-            )
-
-    if pfba_factor is not None:
-        if pfba_factor < 1.0:
-            warn("The 'pfba_factor' should be larger or equal to 1.", UserWarning)
-        with loopless_model:
-            loopless_model.objective = loopless_model.problem.Objective(
-                _total_flux(loopless_model), direction="min"
-            )
-            minimum_sum = loopless_model.slim_optimize(error_value=None)
-        for bounded_model in models:
-            bounded_model.add_cons_vars(
-                [
-                    bounded_model.problem.Constraint(
-                        _total_flux(bounded_model),
-                        ub=pfba_factor * minimum_sum,
-                        name="flux_sum_constraint",
-                    )
-                ]
-            )
 
 
 def _set_mip_gap(model: "Model", mip_gap: float) -> None:
@@ -241,7 +187,7 @@ class ClippedFluxScreening:
         self._model.slim_optimize()
         if self._model.solver.status == optlang.interface.INFEASIBLE:
             return []
-        sutil.check_solver_status(self._model.solver.status)
+        sutil.assert_optimal(self._model, "Loopless screening failed")
 
         variables = self._model.variables
         self._inactive = [

@@ -41,7 +41,8 @@ def test_pfba_flux_variability(
 ) -> None:
     """Test FVA using pFBA."""
     model.solver = all_solvers
-    with pytest.warns(UserWarning):
+    # The total flux cannot be smaller than its minimum at this optimum.
+    with pytest.warns(UserWarning, match="pfba_factor"), pytest.raises(Infeasible):
         flux_variability_analysis(
             model,
             pfba_factor=0.1,
@@ -164,15 +165,41 @@ def test_flux_variability_abs_flux_clip_keeps_solver(
     assert model.slim_optimize() == pytest.approx(optimum)
 
 
+@pytest.mark.parametrize("clip", [None, 0.1])
+def test_flux_variability_preserves_cplex_limits(
+    model: Model, clip: Optional[float]
+) -> None:
+    """A temporary objective limit must not replace the user's limits."""
+    pytest.importorskip("cplex")
+    model.solver = "cplex"
+    limits = model.solver.problem.parameters.simplex.limits
+    limits.lowerobj.set(-2000)
+    limits.upperobj.set(3000)
+    flux_variability_analysis(
+        model,
+        ["FUM", "FRD7"],
+        fraction_of_optimum=None,
+        abs_flux_clip=clip,
+        processes=1,
+    )
+    assert limits.lowerobj.get() == -2000
+    assert limits.upperobj.get() == 3000
+
+
 def test_flux_variability_abs_flux_clip_iteration_limit(model: Model) -> None:
     """Clipped FVA does not take another abort of CPLEX for reaching the clip."""
     pytest.importorskip("cplex")
     model.solver = "cplex"
-    model.solver.problem.parameters.simplex.limits.iterations.set(1)
+    limits = model.solver.problem.parameters.simplex.limits
+    limits.lowerobj.set(-2000)
+    limits.upperobj.set(3000)
+    limits.iterations.set(1)
     with pytest.raises(OptimizationError):
         flux_variability_analysis(
             model, fraction_of_optimum=None, abs_flux_clip=5.0, processes=1
         )
+    assert limits.lowerobj.get() == -2000
+    assert limits.upperobj.get() == 3000
 
 
 @pytest.mark.skipif("SKIP_MP" in os.environ, reason="unsafe for parallel execution")
@@ -521,3 +548,75 @@ def test_fva_all_fluxes_empty_direction(model: Model, reaction_list: list) -> No
     assert fluxes["minimum"].empty
     assert list(fluxes["minimum"].columns) == [r.id for r in model.reactions]
     assert list(fluxes["maximum"].index) == list(bounds.index)
+
+
+@pytest.mark.parametrize("loopless", [None, "fastSNP", "potentials"])
+def test_pfba_without_objective_bound(
+    ll_test_model: Model, loopless: Optional[str]
+) -> None:
+    """An omitted objective bound allows a negative maximum also with pFBA."""
+    model = ll_test_model
+    model.reactions.EX_A.lower_bound = 1
+    model.reactions.v2 *= -1
+    model.objective = model.reactions.v2
+
+    bounds = flux_variability_analysis(
+        model,
+        ["v2"],
+        loopless=loopless,
+        fraction_of_optimum=None,
+        pfba_factor=1,
+        processes=1,
+    )
+
+    assert np.allclose(bounds.loc["v2"], -1)
+
+
+@pytest.mark.parametrize("method", ["fastSNP", "potentials"])
+def test_loopless_objective_bound(ll_test_model: Model, method: str) -> None:
+    """The ordinary optimum of v3 requires a cycle and must not constrain FVA."""
+    model = ll_test_model
+    model.objective = model.reactions.v3
+    assert model.slim_optimize() == pytest.approx(1000)
+    bounds = flux_variability_analysis(
+        model, ["DM_C", "v3"], loopless=method, processes=1
+    )
+    assert bounds.at["DM_C", "maximum"] == pytest.approx(1000)
+    assert bounds.at["v3", "maximum"] == pytest.approx(0, abs=1e-6)
+
+
+@pytest.mark.parametrize("method", ["fastSNP", "potentials"])
+def test_fva_modified_mass_balance(ll_test_model: Model, method: str) -> None:
+    """A changed coefficient can make an exchange flux depend on a cycle."""
+    model = ll_test_model
+    model.reactions.EX_A.upper_bound = 0
+    model.constraints["A"].set_linear_coefficients(
+        {model.reactions.v3.forward_variable: 2}
+    )
+    assert model.slim_optimize() == pytest.approx(500)
+
+    bounds = flux_variability_analysis(
+        model, [("DM_C", "max")], loopless=method, fraction_of_optimum=None, processes=1
+    )
+
+    assert bounds.at["DM_C", "maximum"] == pytest.approx(0, abs=1e-6)
+
+
+@pytest.mark.parametrize("method", ["fastSNP", "potentials"])
+@pytest.mark.parametrize("clip", [None, 0.1])
+def test_fva_forced_cycle(
+    ll_test_model: Model, method: str, clip: Optional[float]
+) -> None:
+    """Detect an infeasible loopless problem even without a reference optimum."""
+    model = ll_test_model
+    model.reactions.v3.lower_bound = 1
+    with pytest.raises(Infeasible):
+        flux_variability_analysis(
+            model,
+            ["v3"],
+            loopless=method,
+            abs_flux_clip=clip,
+            fraction_of_optimum=None,
+            processes=1,
+        )
+    assert model.slim_optimize(error_value=None) == pytest.approx(999)

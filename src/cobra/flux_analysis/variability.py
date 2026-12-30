@@ -1,26 +1,26 @@
 """Provide variability based methods such as flux variability or gene essentiality."""
 
 import logging
+from functools import partial
 from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Set, Tuple, Union
 from warnings import warn
 
 import numpy as np
 import pandas as pd
-from optlang.symbolics import Zero
+from optlang.symbolics import Basic, Zero, add
 
 from ..core import Configuration, get_solution
-from ..util import ProcessPool
+from ..exceptions import OptimizationError
+from ..util import ProcessPool, get_context
 from ..util import solver as sutil
 from .deletion import single_gene_deletion, single_reaction_deletion
 from .find_cyclic_reactions import find_cyclic_reactions
 from .loopless import loopless_fva_iter
 from .loopless_fva import (
     ClippedFluxScreening,
-    add_loopless_objective_bounds,
-    create_loopless_model,
-    requires_loopless_for_all,
+    copy_with_loopless_constraints,
+    fva_requires_loopless_for_all_directions,
 )
-from .parsimonious import add_pfba
 
 
 if TYPE_CHECKING:
@@ -31,213 +31,135 @@ logger = logging.getLogger(__name__)
 configuration = Configuration()
 
 
-def _init_abs_flux_clip_target(abs_flux_clip: Optional[float], sense: str) -> None:
-    """Initialize the global variable that is optimized instead of a flux.
-
-    It is bounded by `abs_flux_clip` and, in `_fva_step`, by the flux of the
-    optimized reaction, so the solver does not need to go beyond the clip.
-    """
-    global _abs_flux_clip_target
-    global _abs_flux_clip_constraint
-    _abs_flux_clip_target = None
-    _abs_flux_clip_constraint = None
-
-    target_name = "_fva_abs_flux_clip_target"
-    constraint_name = "_fva_abs_flux_clip_constraint"
-
-    if abs_flux_clip is None:
-        # An earlier pass on the same model may have left its target behind.
-        if target_name in _model.solver.variables:
-            _model.remove_cons_vars(
-                [_model.constraints[constraint_name], _model.variables[target_name]]
-            )
-        return
-
-    if target_name in _model.solver.variables:
-        _abs_flux_clip_target = _model.variables[target_name]
-    else:
-        _abs_flux_clip_target = _model.problem.Variable(target_name)
-        _model.add_cons_vars([_abs_flux_clip_target])
-
-    if constraint_name in _model.solver.constraints:
-        _abs_flux_clip_constraint = _model.constraints[constraint_name]
-    else:
-        _abs_flux_clip_constraint = _model.problem.Constraint(
-            Zero,
-            name=constraint_name,
-        )
-        _model.add_cons_vars([_abs_flux_clip_constraint])
-
-    if sense == "max":
-        _abs_flux_clip_target.lb = None
-        _abs_flux_clip_target.ub = abs_flux_clip
-        _abs_flux_clip_constraint.ub = 0
-        _abs_flux_clip_constraint.lb = None
-    else:
-        _abs_flux_clip_target.lb = -abs_flux_clip
-        _abs_flux_clip_target.ub = None
-        _abs_flux_clip_constraint.lb = 0
-        _abs_flux_clip_constraint.ub = None
-
-
-def _set_objective_limit(model: "Model", sense: str, limit: Optional[float]) -> bool:
-    """Let the solver stop a linear program once the objective reaches a limit.
-
-    The limit is `limit` for a maximization and `-limit` for a minimization.
-    Only the primal simplex of CPLEX supports this. Without a limit, the
-    defaults of CPLEX are restored. Returns whether a limit was set.
-    """
-    if sutil.interface_to_str(model.problem) != "cplex":
+def _set_cplex_objective_limit(model: "Model", sense: str, clip: float) -> bool:
+    """Stop the primal simplex as soon as the flux reaches the requested clip."""
+    if (
+        sutil.interface_to_str(model.problem) != "cplex"
+        or model.solver.configuration.lp_method != "primal"
+    ):
         return False
+
     limits = model.solver.problem.parameters.simplex.limits
-    limits.upperobj.reset()
-    limits.lowerobj.reset()
-    if limit is None:
-        return False
+    context = get_context(model)
+    # A worker process owns its copy. In the calling process restore both
+    # limits before the next batch, even if an optimization fails.
+    for parameter in (limits.upperobj, limits.lowerobj):
+        if context is not None:
+            context(partial(parameter.set, parameter.get()))
+        parameter.reset()
     if sense == "max":
-        limits.upperobj.set(limit)
+        limits.upperobj.set(clip)
     else:
-        limits.lowerobj.set(-limit)
+        limits.lowerobj.set(-clip)
     return True
 
 
-def _stopped_at_objective_limit(model: "Model") -> bool:
-    """Return whether CPLEX stopped because the objective reached its limit."""
-    solution = model.solver.problem.solution
-    return solution.get_status() == solution.status.abort_obj_limit
+class _FVAWorker:
+    """Optimize one direction for a batch of reactions on the same model."""
 
+    def __init__(
+        self,
+        model: "Model",
+        sense: str,
+        cycle_free_flux: bool,
+        abs_flux_clip: Optional[float],
+        all_fluxes: bool,
+    ) -> None:
+        self.model = model
+        self.cycle_free_flux = cycle_free_flux
+        self.clip = abs_flux_clip
+        self.all_fluxes = all_fluxes
+        self.clip_constraint = None
+        self.stop_at_clip = False
+        model.objective_direction = sense
+        if abs_flux_clip is None or cycle_free_flux:
+            return
 
-def _init_worker(
-    model: "Model",
-    loopless: bool,
-    sense: str,
-    abs_flux_clip: Optional[float],
-    all_fluxes: bool = False,
-) -> None:
-    """Initialize a global model object for multiprocessing.
+        # Apply pending removals of integer variables before checking the type.
+        model.solver.update()
+        if model.solver.is_integer:
+            self._add_clip_target(sense, abs_flux_clip)
+        elif not all_fluxes:
+            # Early termination need not yield an optimal distribution.
+            self.stop_at_clip = _set_cplex_objective_limit(model, sense, abs_flux_clip)
 
-    Parameters
-    ----------
-    model: cobra.Model
-        The model to operate on.
-    loopless: bool
-        Whether to use loopless version.
-    sense: {"max", "min"}
-        Whether to maximise or minimise objective.
-    abs_flux_clip: float, optional
-        Clips optimal flux values by absolute value.
-    all_fluxes: bool, optional
-        Whether to keep the complete flux distribution for each optimum.
-
-    """
-    global _model
-    global _loopless
-    global _abs_flux_clip
-    global _all_fluxes
-    global _stops_at_clip
-    _model = model
-    _model.solver.objective.direction = sense
-    _loopless = loopless
-    _abs_flux_clip = abs_flux_clip
-    _all_fluxes = all_fluxes
-
-    # The clip target bounds the objective of a MILP. It slows a linear
-    # program down, which is clipped after the optimization instead.
-    # Pending changes, such as removed loopless variables, are applied first.
-    _model.solver.update()
-    is_milp = _model.solver.is_integer
-    _init_abs_flux_clip_target(
-        abs_flux_clip if is_milp and not loopless else None, sense
-    )
-    # The limit only applies to linear programs, and a stopped optimization
-    # has no optimal flux distribution to return.
-    stop_at_clip = abs_flux_clip is not None and not (is_milp or loopless or all_fluxes)
-    _stops_at_clip = _set_objective_limit(
-        _model, sense, abs_flux_clip if stop_at_clip else None
-    )
-
-
-def _set_objective_coefficient(rxn: "Reaction", coefficient: int) -> None:
-    """Set the coefficient of the flux of a reaction in the global objective.
-
-    With a clip target, the objective is the target, which is tied to the flux.
-    """
-    if _abs_flux_clip_target is None:
-        _model.solver.objective.set_linear_coefficients(
-            {rxn.forward_variable: coefficient, rxn.reverse_variable: -coefficient}
+    def _add_clip_target(self, sense: str, clip: float) -> None:
+        """Maximize min(flux, clip) or minimize max(flux, -clip) in a MILP."""
+        model = self.model
+        maximize = sense == "max"
+        target = model.problem.Variable(
+            "_fva_abs_flux_clip_target",
+            lb=None if maximize else -clip,
+            ub=clip if maximize else None,
         )
-    else:
-        _abs_flux_clip_constraint.set_linear_coefficients(
+        self.clip_constraint = model.problem.Constraint(
+            target,
+            lb=None if maximize else 0,
+            ub=0 if maximize else None,
+            name="_fva_abs_flux_clip_constraint",
+        )
+        model.add_cons_vars([target, self.clip_constraint])
+        model.objective = model.problem.Objective(target, direction=sense)
+
+    def _set_flux_coefficient(self, reaction: "Reaction", coefficient: int) -> None:
+        """Set the flux in the objective or in the constraint on target - flux."""
+        if self.clip_constraint is None:
+            expression = self.model.objective
+        else:
+            expression = self.clip_constraint
+            coefficient = -coefficient
+        expression.set_linear_coefficients(
             {
-                _abs_flux_clip_target: coefficient,
-                rxn.forward_variable: -coefficient,
-                rxn.reverse_variable: coefficient,
+                reaction.forward_variable: coefficient,
+                reaction.reverse_variable: -coefficient,
             }
         )
-        _model.solver.objective.set_linear_coefficients(
-            {_abs_flux_clip_target: coefficient}
-        )
+
+    def optimize(self, reaction_id: str) -> Tuple[str, float, Optional[pd.Series]]:
+        """Compute a bound and optionally return the distribution attaining it."""
+        model = self.model
+        reaction = model.reactions.get_by_id(reaction_id)
+        self._set_flux_coefficient(reaction, 1)
+        try:
+            model.slim_optimize()
+            if self.stop_at_clip and model.solver.status != sutil.OPTIMAL:
+                solution = model.solver.problem.solution
+                if solution.get_status() == solution.status.abort_obj_limit:
+                    bound = (
+                        self.clip if model.objective_direction == "max" else -self.clip
+                    )
+                    return reaction_id, bound, None
+            sutil.assert_optimal(
+                model, f"Could not optimize flux through {reaction_id}"
+            )
+
+            fluxes = None
+            if self.cycle_free_flux:
+                if self.all_fluxes:
+                    fluxes = loopless_fva_iter(model, reaction, solution=True).fluxes
+                    value = fluxes[reaction_id]
+                else:
+                    value = loopless_fva_iter(model, reaction)
+            else:
+                value = model.objective.value
+                if self.all_fluxes:
+                    fluxes = get_solution(model).fluxes
+            if self.clip is not None:
+                value = min(max(value, -self.clip), self.clip)
+            return reaction_id, value, fluxes
+        finally:
+            self._set_flux_coefficient(reaction, 0)
+
+
+def _init_worker(*args) -> None:
+    """Build the worker once in each child process."""
+    global _worker
+    _worker = _FVAWorker(*args)
 
 
 def _fva_step(reaction_id: str) -> Tuple[str, float, Optional[pd.Series]]:
-    """Take a step for calculating FVA.
-
-    Parameters
-    ----------
-    reaction_id: str
-        The ID of the reaction.
-
-    Returns
-    -------
-    tuple of (str, float, pandas.Series or None)
-        The reaction ID, the possibly clipped flux value, and the optional
-        complete flux distribution.
-
-    """
-    global _model
-    global _loopless
-    global _abs_flux_clip
-    global _all_fluxes
-    global _stops_at_clip
-
-    rxn = _model.reactions.get_by_id(reaction_id)
-
-    # The previous objective assignment already triggers a reset
-    # so directly update coefs here to not trigger redundant resets
-    # in the history manager which can take longer than the actual
-    # FVA for small models
-    try:
-        _set_objective_coefficient(rxn, 1)
-        _model.slim_optimize()
-        # With an objective limit, CPLEX stops once it reaches the clip.
-        if not (_stops_at_clip and _stopped_at_objective_limit(_model)):
-            sutil.check_solver_status(_model.solver.status)
-        fluxes = None
-        if _loopless:
-            if _all_fluxes:
-                solution = loopless_fva_iter(_model, rxn, solution=True)
-                value = None if solution is None else solution.fluxes[reaction_id]
-                fluxes = None if solution is None else solution.fluxes
-            else:
-                value = loopless_fva_iter(_model, rxn)
-        else:
-            value = _model.solver.objective.value
-            if _all_fluxes:
-                fluxes = get_solution(_model).fluxes
-
-        # handle infeasible case
-        if value is None:
-            value = float("nan")
-            logger.warning(
-                f"Could not get flux for reaction {rxn.id}, setting it to NaN. "
-                "This is usually due to numerical instability."
-            )
-        elif _abs_flux_clip is not None:
-            value = min(max(value, -_abs_flux_clip), _abs_flux_clip)
-    finally:
-        _set_objective_coefficient(rxn, 0)
-
-    return reaction_id, value, fluxes
+    """Send only the reaction identifier to the worker process."""
+    return _worker.optimize(reaction_id)
 
 
 def _parse_reaction_requests(
@@ -305,56 +227,61 @@ def _split_cyclic_requests(
     return non_cyclic_requests, cyclic_requests
 
 
+def _total_flux(model: "Model") -> Basic:
+    """Return the sum of the forward and reverse variables of all reactions."""
+    return add(
+        [
+            variable
+            for reaction in model.reactions
+            for variable in (reaction.forward_variable, reaction.reverse_variable)
+        ]
+    )
+
+
 def _add_objective_bounds(
-    model: "Model", fraction_of_optimum: Optional[float], pfba_factor: Optional[float]
+    model: "Model",
+    reference_model: "Model",
+    fraction_of_optimum: Optional[float],
+    pfba_factor: Optional[float],
 ) -> None:
-    """Constrain the objective and the total flux to stay close to their optima."""
-    prob = model.problem
+    """Use the same objective and total flux bounds for all FVA subproblems.
+
+    Compute both optima on the reference model, which includes loopless
+    constraints when requested. Minimize total flux after imposing the
+    objective bound, or with no objective bound if the fraction is None.
+    """
+    models = [model] if model is reference_model else [model, reference_model]
     if fraction_of_optimum is not None:
-        # Safety check before setting up FVA.
-        model.slim_optimize(
+        optimum = reference_model.slim_optimize(
             error_value=None,
             message="There is no optimal solution for the chosen objective!",
         )
-        # Add the previous objective as a variable to the model then set it to
-        # zero. This also uses the fraction to create the lower/upper bound for
-        # the old objective.
-        # TODO: Use utility function here (fix_objective_as_constraint)?
-        if model.solver.objective.direction == "max":
-            fva_old_objective = prob.Variable(
-                "fva_old_objective",
-                lb=fraction_of_optimum * model.solver.objective.value,
+        bound = fraction_of_optimum * optimum
+        for current in models:
+            maximize = current.objective_direction == "max"
+            constraint = current.problem.Constraint(
+                current.objective.expression,
+                lb=bound if maximize else None,
+                ub=None if maximize else bound,
+                name="fva_old_objective_constraint",
             )
-        else:
-            fva_old_objective = prob.Variable(
-                "fva_old_objective",
-                ub=fraction_of_optimum * model.solver.objective.value,
-            )
-        fva_old_obj_constraint = prob.Constraint(
-            model.solver.objective.expression - fva_old_objective,
-            lb=0,
-            ub=0,
-            name="fva_old_objective_constraint",
-        )
-        model.add_cons_vars([fva_old_objective, fva_old_obj_constraint])
+            current.add_cons_vars([constraint])
 
     if pfba_factor is not None:
         if pfba_factor < 1.0:
-            warn(
-                "The 'pfba_factor' should be larger or equal to 1.",
-                UserWarning,
+            warn("The 'pfba_factor' should be larger or equal to 1.", UserWarning)
+        with reference_model:
+            reference_model.objective = reference_model.problem.Objective(
+                _total_flux(reference_model), direction="min"
             )
-        with model:
-            add_pfba(model, fraction_of_optimum=0)
-            ub = model.slim_optimize(error_value=None)
-            flux_sum = prob.Variable("flux_sum", ub=pfba_factor * ub)
-            flux_sum_constraint = prob.Constraint(
-                model.solver.objective.expression - flux_sum,
-                lb=0,
-                ub=0,
+            minimum_sum = reference_model.slim_optimize(error_value=None)
+        for current in models:
+            constraint = current.problem.Constraint(
+                _total_flux(current),
+                ub=pfba_factor * minimum_sum,
                 name="flux_sum_constraint",
             )
-        model.add_cons_vars([flux_sum, flux_sum_constraint])
+            current.add_cons_vars([constraint])
 
 
 def _optimize_reactions(
@@ -369,7 +296,7 @@ def _optimize_reactions(
     """Minimize or maximize the flux of each reaction, in parallel if requested."""
     if not reaction_ids:
         return []
-    initargs = (model, cycle_free_flux, sense, abs_flux_clip, all_fluxes)
+    initargs = (model, sense, cycle_free_flux, abs_flux_clip, all_fluxes)
     processes = min(processes, len(reaction_ids))
     if processes > 1:
         # We create and destroy a new pool here in order to set the
@@ -382,12 +309,9 @@ def _optimize_reactions(
             return list(
                 pool.imap_unordered(_fva_step, reaction_ids, chunksize=chunk_size)
             )
-    _init_worker(*initargs)
-    # Workers set the objective limit on their own copies of the model.
-    try:
-        return list(map(_fva_step, reaction_ids))
-    finally:
-        _set_objective_limit(model, sense, None)
+    with model:
+        worker = _FVAWorker(*initargs)
+        return list(map(worker.optimize, reaction_ids))
 
 
 def _confirm_clipped_bounds(
@@ -399,6 +323,7 @@ def _confirm_clipped_bounds(
 ) -> Iterator[Tuple[str, str, Optional[pd.Series]]]:
     """Optimize the candidates and yield those whose bound reaches the clip."""
     for direction in ("minimum", "maximum"):
+        sign = 1 if direction == "maximum" else -1
         rxn_ids = [rxn_id for rxn_id, d in candidates if d == direction]
         for rxn_id, bound, fluxes in _optimize_reactions(
             model,
@@ -409,7 +334,7 @@ def _confirm_clipped_bounds(
             processes=processes,
             all_fluxes=all_fluxes,
         ):
-            if abs(bound) >= abs_flux_clip - model.tolerance:
+            if sign * bound >= abs_flux_clip:
                 yield direction, rxn_id, fluxes
 
 
@@ -459,7 +384,7 @@ def _find_clipped_loopless_bounds(
                         all_fluxes,
                     ):
                         result[direction][rxn_id] = fluxes
-        except Exception:
+        except OptimizationError:
             logger.warning(
                 "Screening for clipped loopless flux bounds failed. "
                 "The remaining bounds are optimized one by one.",
@@ -626,7 +551,6 @@ def flux_variability_analysis(
     cyclic_reactions, cyclic_directions = [], []
     if loopless is not None:
         cyclic_reactions, cyclic_directions = find_cyclic_reactions(model)
-    # Only cyclic directions can differ between FVA and loopless FVA.
     plain_requests, cyclic_requests = _split_cyclic_requests(
         requested, cyclic_reactions, cyclic_directions
     )
@@ -635,22 +559,24 @@ def flux_variability_analysis(
     use_loopless_constraints = loopless in ("fastSNP", "potentials")
     with model:
         loopless_model = model
-        if use_loopless_constraints:
-            loopless_model = create_loopless_model(model, loopless, cyclic_reactions)
-            add_loopless_objective_bounds(
-                model, loopless_model, fraction_of_optimum, pfba_factor
+        if use_loopless_constraints and cyclic_reactions:
+            loopless_model = copy_with_loopless_constraints(
+                model, loopless, cyclic_reactions
             )
-            loopless_model.objective = Zero
-            if all_fluxes or requires_loopless_for_all(
-                model, cyclic_reactions, cyclic_directions
-            ):
-                # Screening still covers the cyclic directions only.
-                plain_requests = {"minimum": [], "maximum": []}
-                loopless_requests = requested
-        else:
-            _add_objective_bounds(model, fraction_of_optimum, pfba_factor)
 
-        model.objective = Zero  # This will trigger the reset as well
+        _add_objective_bounds(model, loopless_model, fraction_of_optimum, pfba_factor)
+        if use_loopless_constraints and (
+            all_fluxes
+            or fva_requires_loopless_for_all_directions(
+                model, cyclic_reactions, cyclic_directions
+            )
+        ):
+            plain_requests = {"minimum": [], "maximum": []}
+            loopless_requests = requested
+
+        model.objective = Zero
+        if loopless_model is not model:
+            loopless_model.objective = Zero
 
         if (
             use_loopless_constraints

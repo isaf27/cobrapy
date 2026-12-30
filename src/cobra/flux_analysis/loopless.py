@@ -286,15 +286,13 @@ def loopless_fva_iter(
     reaction: "Reaction",
     solution: bool = False,
     zero_cutoff: Optional[float] = None,
-) -> Union[float, Dict[str, float]]:
+) -> Union[float, "Solution"]:
     """Plugin to get a loopless FVA solution from single FVA iteration.
 
     Assumes the following about `model` and `reaction`:
     1. The model objective is set to be `reaction`.
     2. The model has been optimized and contains the minimum/maximum flux
        for `reaction`.
-    3. The model contains an auxiliary variable called "fva_old_objective"
-       denoting the previous objective.
 
     Parameters
     ----------
@@ -312,7 +310,7 @@ def loopless_fva_iter(
 
     Returns
     -------
-    single float or dict of {str: float}
+    float or cobra.Solution
         Returns the minimized/maximized flux through `reaction` if
         `solution` is False. Otherwise, returns a loopless flux
         solution object containing the minimum/maximum flux for `reaction`.
@@ -324,18 +322,13 @@ def loopless_fva_iter(
     sol = get_solution(model)
     objective_dir = model.objective.direction
 
-    # Handle a suddenly infeasible solution,
-    # usually due to numerical instability
-    if current is None:
-        return None
-
     # boundary reactions can not be part of cycles, but the rest of a solution can
     if reaction.boundary and not solution:
         return current
 
     with model:
         _add_cycle_free(model, sol.fluxes)
-        model.slim_optimize()
+        model.slim_optimize(error_value=None)
 
         # If the previous optimum is maintained in the loopless solution it was
         # loopless and we are done
@@ -346,10 +339,10 @@ def loopless_fva_iter(
 
         # If previous optimum was not in the loopless solution create a new
         # almost loopless solution containing only loops including the current
-        # reaction. Than remove all of those loops.
+        # reaction. Then remove all of those loops.
         ll_sol = get_solution(model).fluxes
         reaction.bounds = (current, current)
-        model.slim_optimize()
+        model.slim_optimize(error_value=None)
         almost_ll_sol = get_solution(model).fluxes
 
     with model:
@@ -363,9 +356,9 @@ def loopless_fva_iter(
                 rxn.bounds = max(0, rxn.lower_bound), min(0, rxn.upper_bound)
 
         if solution:
-            best = model.optimize()
+            best = model.optimize(raise_error=True)
         else:
-            model.slim_optimize()
+            model.slim_optimize(error_value=None)
             best = reaction.flux
     model.objective.direction = objective_dir
     return best
