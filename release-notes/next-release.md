@@ -8,18 +8,18 @@
 - Set `fraction_of_optimum=None` to run FVA without a bound on the original objective.
 - `abs_flux_clip` can speed up FVA when you do not need exact flux bounds beyond a limit. For example, `abs_flux_clip=0.1` clips the reported bounds to `[-0.1, 0.1]`. `find_blocked_reactions` uses this setting by default.
 - To exclude internal cycles when you search for blocked reactions, pass `loopless="fastSNP"` or `loopless="potentials"` to `find_blocked_reactions`.
-- `find_blocked_reactions` now reports blocked directions separately in `forward_blocked` and `reverse_blocked`. The result still lists the IDs of reactions blocked in both directions.
+- `find_blocked_reactions` now reports blocked directions separately in `forward_blocked` and `reverse_blocked`. The result lists the IDs of reactions blocked in both directions.
 - `cobra.manipulation.clip_reaction_bounds(model, max_bound)` limits all reaction bounds to `[-max_bound, max_bound]`. It changes the model in place.
 
 ## Fixes
 
 - Loopless FVA now checks whether removing a cycle could violate other constraints. This fixes incorrect flux bounds for reactions outside the cycle.
-- `find_blocked_reactions` no longer sets a bound of zero on the model objective. It now returns reaction IDs in the order you requested.
+- `find_blocked_reactions` no longer sets a bound of zero on the model objective.
 - To improve numerical stability, `find_cyclic_reactions` now uses a default search bound of 1,000 instead of 10,000.
 
 ## Other
 
-- You can now import `find_blocked_reactions` from `cobra.flux_analysis.blocked`. Both previous import paths still work. `find_blocked_reactions` and `flux_variability_analysis` keep the same order for existing positional arguments.
+- You can now import `find_blocked_reactions` from `cobra.flux_analysis.blocked`.
 
 ## Deprecated features
 
