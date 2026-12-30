@@ -27,5 +27,5 @@
 
 ## Backwards incompatible changes
 
-- With `loopless="fastSNP"`, `flux_variability_analysis` can now return different flux bounds and take longer for the same inputs.
+- We fixed a bug in `flux_variability_analysis` that let internal cycles affect the limits on the objective or total flux. With `loopless="fastSNP"`, this fix can change the reported flux bounds.
 - `flux_variability_analysis` and `find_blocked_reactions` now raise `OptimizationError` if the solver cannot compute a requested bound. If no flux distribution satisfies the constraints, they raise `Infeasible`, a subclass of `OptimizationError`.
