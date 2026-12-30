@@ -4,7 +4,7 @@
 
 - You can now use the metabolite potentials formulation to exclude internal cycles. Set `method="potentials"` in `add_loopless` or `loopless="potentials"` in `flux_variability_analysis`.
 - In `add_loopless`, use `flux_threshold` to set the minimum absolute flux for active reactions. Each constrained reaction then has a separate binary indicator for each direction.
-- Flux variability analysis (FVA) can now compute just one bound for a reaction. Pass `(reaction, "minimum")` or `(reaction, "maximum")` in `reaction_list`.
+- Flux variability analysis (FVA) can now compute just the minimum or maximum flux for a reaction. In `flux_variability_analysis`, add `(reaction, "minimum")` or `(reaction, "maximum")` to `reaction_list`.
 - Set `fraction_of_optimum=None` to run FVA without a bound on the original objective.
 - `abs_flux_clip` can speed up FVA when you do not need exact flux bounds beyond a limit. For example, `abs_flux_clip=0.1` clips the reported bounds to `[-0.1, 0.1]`. `find_blocked_reactions` uses this setting by default.
 - To exclude internal cycles when you search for blocked reactions, pass `loopless="fastSNP"` or `loopless="potentials"` to `find_blocked_reactions`.
