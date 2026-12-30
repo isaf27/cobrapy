@@ -12,6 +12,10 @@ if TYPE_CHECKING:
     from cobra import Model, Reaction
 
 
+# Reaction energies encode direction only. Their scale is independent of flux.
+_ENERGY_BOUND = 1000.0
+
+
 def _add_constraints(
     model: "Model", constraints: List[Tuple["Constraint", Dict["Variable", float]]]
 ) -> None:
@@ -28,7 +32,7 @@ def add_nullspace_energies(
     n_int: np.ndarray,
     zero_cutoff: float,
 ) -> List[Dict["Variable", float]]:
-    """Add an energy variable G_i per reaction with N_int * G = 0.
+    """Add an energy variable G_i per reaction with N_int @ G = 0.
 
     The rows of `n_int` are the basis vectors of the nullspace and its columns
     correspond to `reactions`.
@@ -54,35 +58,34 @@ def add_nullspace_energies(
 
 
 def add_potential_energies(
-    model: "Model",
-    s_int: np.ndarray,
-    zero_cutoff: float,
+    model: "Model", reactions: List["Reaction"], zero_cutoff: float
 ) -> List[Dict["Variable", float]]:
-    """Add a potential variable per metabolite, so that G = S_int^T * potentials.
+    """Express reaction energies as G = S_int.T @ potentials.
 
-    The columns of `s_int` correspond to the constrained reactions.
-
-    Returns the energy of each reaction as coefficients of a linear expression.
+    Use the stoichiometry of each reaction directly so there is no need to
+    construct a dense stoichiometric matrix for the potential formulation.
     """
-    potentials = [
-        model.problem.Variable(f"potential_{i}") for i in range(s_int.shape[0])
-    ]
-    model.add_cons_vars(potentials)
-    return [
-        {
-            potential: coefficient
-            for potential, coefficient in zip(potentials, column)
-            if abs(coefficient) > zero_cutoff
-        }
-        for column in s_int.T
-    ]
+    potentials = {}
+    energies = []
+    for reaction in reactions:
+        energy = {}
+        for metabolite, coefficient in reaction.metabolites.items():
+            if abs(coefficient) <= zero_cutoff:
+                continue
+            if metabolite not in potentials:
+                potentials[metabolite] = model.problem.Variable(
+                    f"potential_{len(potentials)}"
+                )
+            energy[potentials[metabolite]] = coefficient
+        energies.append(energy)
+    model.add_cons_vars(list(potentials.values()))
+    return energies
 
 
 def add_indicators(
     model: "Model",
     reactions: List["Reaction"],
     energies: List[Dict["Variable", float]],
-    max_bound: float,
 ) -> None:
     """Add one indicator per reaction that couples its direction to its energy."""
     prob = model.problem
@@ -103,11 +106,11 @@ def add_indicators(
             name=f"on_off_reverse_{rxn.id}",
         )
         to_add.extend([indicator, on_off_forward, on_off_reverse])
-        # -(max_bound + 1) * a_i + 1 <= G_i <= -(max_bound + 1) * a_i + max_bound
+        # 1 <= G_i + (M + 1) * a_i <= M
         energy_range = prob.Constraint(
-            Zero, lb=1, ub=max_bound, name=f"delta_g_range_{rxn.id}"
+            Zero, lb=1, ub=_ENERGY_BOUND, name=f"delta_g_range_{rxn.id}"
         )
-        energy_ranges.append((energy_range, {**energy, indicator: max_bound + 1}))
+        energy_ranges.append((energy_range, {**energy, indicator: _ENERGY_BOUND + 1}))
     model.add_cons_vars(to_add)
     _add_constraints(model, energy_ranges)
 
@@ -116,7 +119,6 @@ def add_directional_indicators(
     model: "Model",
     reactions: List["Reaction"],
     energies: List[Dict["Variable", float]],
-    max_bound: float,
     flux_threshold: float,
 ) -> None:
     """Add one indicator per reaction direction, coupled to the energy.
@@ -169,19 +171,19 @@ def add_directional_indicators(
                 on_off_minimum2,
             ]
         )
-        # G_i <= -(max_bound + 1) * a_i+ + max_bound
+        # G_i <= -(M + 1) * a_i+ + M
         energy_range_maximum = prob.Constraint(
-            Zero, ub=max_bound, name=f"delta_g_range_maximum_{rxn.id}"
+            Zero, ub=_ENERGY_BOUND, name=f"delta_g_range_maximum_{rxn.id}"
         )
         energy_ranges.append(
-            (energy_range_maximum, {**energy, indicator_maximum: max_bound + 1})
+            (energy_range_maximum, {**energy, indicator_maximum: _ENERGY_BOUND + 1})
         )
-        # G_i >= (max_bound + 1) * a_i- - max_bound
+        # G_i >= (M + 1) * a_i- - M
         energy_range_minimum = prob.Constraint(
-            Zero, lb=-max_bound, name=f"delta_g_range_minimum_{rxn.id}"
+            Zero, lb=-_ENERGY_BOUND, name=f"delta_g_range_minimum_{rxn.id}"
         )
         energy_ranges.append(
-            (energy_range_minimum, {**energy, indicator_minimum: -(max_bound + 1)})
+            (energy_range_minimum, {**energy, indicator_minimum: -(_ENERGY_BOUND + 1)})
         )
     model.add_cons_vars(to_add)
     _add_constraints(model, energy_ranges)

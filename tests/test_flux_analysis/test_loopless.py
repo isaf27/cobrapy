@@ -109,13 +109,30 @@ def test_add_loopless(
 
 
 @pytest.mark.parametrize("method", ["fastSNP", "potentials", "original"])
-def test_add_loopless_flux_threshold(ll_test_model: Model, method: str) -> None:
-    """An active directional indicator requires a flux of `flux_threshold`."""
+@pytest.mark.parametrize("reverse", [False, True])
+def test_add_loopless_flux_threshold(
+    ll_test_model: Model, method: str, reverse: bool
+) -> None:
+    """A required flux of one must increase in magnitude to meet the threshold."""
+    reaction = ll_test_model.reactions.v1
+    reaction.lower_bound = 1
+    if reverse:
+        reaction *= -1
+    ll_test_model.objective = reaction
+    ll_test_model.objective_direction = "max" if reverse else "min"
+    sign = -1 if reverse else 1
+    assert ll_test_model.slim_optimize() == pytest.approx(sign)
+
     add_loopless(ll_test_model, method=method, flux_threshold=5.0)
-    ll_test_model.variables["indicator_maximum_v1"].lb = 1
-    ll_test_model.objective = ll_test_model.reactions.v1
-    ll_test_model.objective_direction = "min"
-    assert ll_test_model.slim_optimize() == pytest.approx(5.0)
+
+    assert ll_test_model.slim_optimize() == pytest.approx(sign * 5)
+
+
+@pytest.mark.parametrize("threshold", [0, -1, float("inf"), float("nan")])
+def test_invalid_flux_threshold(model: Model, threshold: float) -> None:
+    """Reject invalid minimum fluxes before modifying the model."""
+    with pytest.raises(ValueError, match="flux_threshold"):
+        add_loopless(model, flux_threshold=threshold)
 
 
 def test_add_loopless_flux_threshold_warning(ll_test_model: Model) -> None:
@@ -145,7 +162,7 @@ def test_add_loopless_acyclic(ll_test_model: Model) -> None:
     assert list(ll_test_model.constraints) == constraints
 
 
-@pytest.mark.parametrize("method", ["fastSNP", "original"])
+@pytest.mark.parametrize("method", ["fastSNP", "potentials", "original"])
 def test_add_loopless_boundary_only(ll_test_model: Model, method: str) -> None:
     """Boundary-only models cannot contain an internal cycle."""
     ll_test_model.remove_reactions(["v1", "v2", "v3"])
@@ -156,7 +173,7 @@ def test_add_loopless_boundary_only(ll_test_model: Model, method: str) -> None:
     assert ll_test_model.slim_optimize() == pytest.approx(expected_objective)
 
 
-@pytest.mark.parametrize("method", ["fastSNP", "original"])
+@pytest.mark.parametrize("method", ["fastSNP", "potentials", "original"])
 @pytest.mark.parametrize("reactions", [[], ["EX_A", "DM_C"]])
 def test_add_loopless_empty_internal_selection(
     ll_test_model: Model, method: str, reactions: list
@@ -176,14 +193,22 @@ def test_add_loopless_empty_internal_selection(
 
 @pytest.mark.parametrize("method", ["fastSNP", "potentials", "original"])
 def test_add_loopless_given_reactions(ll_test_model: Model, method: str) -> None:
-    """Every given reaction gets an indicator, also if it cannot be in a loop."""
-    expected_objective = ll_test_model.slim_optimize()
+    """A threshold also applies when the selected reactions form no cycle."""
+    ll_test_model.reactions.v1.lower_bound = 1
+    ll_test_model.objective = ll_test_model.reactions.v1
+    ll_test_model.objective_direction = "min"
+    add_loopless(ll_test_model, method=method, reactions=["v1", "v2"], flux_threshold=5)
 
-    add_loopless(ll_test_model, method=method, reactions=["v1", "v2"])
+    assert ll_test_model.slim_optimize(error_value=None) == pytest.approx(5)
 
-    assert "indicator_v1" in ll_test_model.variables
-    assert "indicator_v2" in ll_test_model.variables
-    assert ll_test_model.slim_optimize() == pytest.approx(expected_objective)
+
+def test_loopless_threshold_uses_selected_bounds(ll_test_model: Model, recwarn) -> None:
+    """A large exchange bound has no bearing on the directional indicators."""
+    for reaction in ll_test_model.reactions:
+        reaction.upper_bound = float("inf") if reaction.boundary else 1
+    add_loopless(ll_test_model, method="potentials", flux_threshold=1e-4)
+    assert not [w for w in recwarn if "integrality tolerance" in str(w.message)]
+    assert ll_test_model.slim_optimize(error_value=None) == pytest.approx(1)
 
 
 def test_add_loopless_all_blocked(ll_test_model: Model) -> None:

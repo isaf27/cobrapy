@@ -23,27 +23,27 @@ if TYPE_CHECKING:
     from cobra import Model, Reaction, Solution
 
 
-def _warn_about_integrality_tolerance(
+def _warn_if_flux_threshold_too_small(
     model: "Model", flux_threshold: float, max_bound: float
 ) -> None:
-    """Warn if inactive indicators may allow a flux close to `flux_threshold`."""
-    # Not all solver interfaces expose this tolerance.
-    integrality_tolerance = getattr(
-        model.solver.configuration.tolerances, "integrality", None
-    )
-
-    if (
-        integrality_tolerance is None
-        or max_bound * integrality_tolerance >= flux_threshold * 0.5
-    ):
-        warn(
-            f"The `flux_threshold` of {flux_threshold} is not well above the "
-            f"product of the maximum bound ({max_bound}) and the integrality "
-            f"tolerance of the solver ({integrality_tolerance}), so inactive "
-            "indicators may not block fluxes reliably. Please see the notes "
-            "of `add_loopless`.",
-            UserWarning,
+    """Warn when rounding a binary variable to zero can hide appreciable flux."""
+    tolerance = getattr(model.solver.configuration.tolerances, "integrality", None)
+    if tolerance is None:
+        reason = "The solver does not report its integrality tolerance."
+    elif max_bound * tolerance >= 0.5 * flux_threshold:
+        reason = (
+            "The solver may treat a reaction as inactive even when it carries "
+            f"a flux of up to {max_bound * tolerance:g}."
         )
+    else:
+        return
+    warn(
+        f"{reason} Please check that the maximum absolute reaction bound "
+        f"({max_bound:g}) times the solver's integrality tolerance is well "
+        f"below flux_threshold ({flux_threshold:g}). See add_loopless for details.",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def add_loopless(
@@ -53,23 +53,10 @@ def add_loopless(
     reactions: Optional[List[str]] = None,
     flux_threshold: Optional[float] = None,
 ) -> None:
-    """Modify a model so all feasible flux distributions are loopless.
+    """Add constraints that exclude internal cycles from feasible fluxes.
 
-    It adds variables and constraints to a model which will disallow flux
-    distributions with loops. This function *will* modify your model.
-
-    If `method` is set to "original" or "fastSNP" the used formulation
-    is described in [1]_. If `method` is set to "fastSNP", it uses a
-    faster implementation based on the Fast-SNP algorithm [2]_.
-
-    If `method` is set to "potentials", it uses metabolite potential
-    variables instead of nullspace-based constraints.
-
-    In most cases you probably want to use the much faster
-    `loopless_solution`. May be used in cases where you want to add complex
-    constraints and objectives (for instance quadratic objectives) to the
-    model afterwards or use an approximation of Gibbs free energy directions
-    in your model.
+    This modifies the model in place. Use :func:`loopless_solution` to remove
+    loops from a single flux distribution without adding integer variables.
 
     Parameters
     ----------
@@ -80,31 +67,32 @@ def add_loopless(
         smaller than `zero_cutoff` are considered to be zero. The default
         uses the `model.tolerance` (default None).
     method : str, "original", "fastSNP", or "potentials", optional
-        The method used to add loopless constraints. The "original" method
-        uses the original nullspace formulation from [1]_, while "fastSNP"
-        uses a faster nullspace implementation based on the FastSNP
-        algorithm. The "potentials" method adds constraints based on
-        metabolite potential variables. The "fastSNP" and "potentials"
-        methods are much faster in most cases, with relative performance
-        depending on the model and optimization problem.
+        The "original" formulation uses a nullspace basis [1]_. The
+        default "fastSNP" computes a sparse basis with Fast-SNP [2]_.
+        The "potentials" formulation expresses reaction energies as linear
+        combinations of metabolite potentials [3]_.
     reactions : list of str, optional
-        The list of reaction IDs to constrain. All cycles within these
-        reactions will be removed. If `None`, all reactions will be constrained.
-    flux_threshold : float, optional
-        If provided, each constrained reaction gets one binary indicator
-        per direction, ``indicator_maximum_<id>`` and
-        ``indicator_minimum_<id>``, instead of a single one. An active
-        indicator requires a flux of at least `flux_threshold` in its
-        direction (default None).
+        Restrict loop removal to cycles within these reactions. Each listed
+        internal reaction gets indicators. By default, the method selects
+        internal reactions that can participate in cycles.
+    flux_threshold : positive float, optional
+        Set a minimum absolute flux for active reactions. Each constrained
+        reaction then has one binary indicator per direction. The minimum
+        flux in each direction is `flux_threshold` times its indicator.
+        By default, one indicator controls the sign of the flux and there
+        is no minimum magnitude.
 
     Notes
     -----
-    An inactive indicator may still take a value up to the integrality
-    tolerance of the solver, which permits a flux of that tolerance times the
-    bound of the reaction. With `flux_threshold`, this product has to stay
-    well below the threshold. If it does not, increase `flux_threshold`, lower
-    the integrality tolerance, or reduce large bounds, for instance with
-    :func:`cobra.manipulation.clip_reaction_bounds`.
+    With directional indicators (`flux_threshold` set), the solver can treat
+    a small positive indicator as zero. The corresponding flux can still be
+    as large as the absolute flux bound times the integrality tolerance.
+    Keep this product well below `flux_threshold`. If necessary, increase
+    `flux_threshold`, tighten the integrality tolerance or reduce the maximum
+    bound with :func:`cobra.manipulation.clip_reaction_bounds`.
+
+    The auxiliary reaction energies encode the signs of the fluxes. Their
+    absolute values are bounded by 1000, independently of the flux bounds.
 
     References
     ----------
@@ -115,46 +103,46 @@ def add_loopless(
     .. [2] Fast-SNP: a fast matrix pre-processing algorithm for efficient
        loopless flux optimization of metabolic models. Saa PA, Nielsen LK.
        Bioinformatics. 2016 Dec;32(24):3807–3814. doi: 10.1093/bioinformatics/btw555.
+    .. [3] Thermodynamic constraints for biochemical networks.
+       Beard DA, Babson E, Curtis E, Qian H. J Theor Biol.
+       2004 Jun 7;228(3):327-33. doi: 10.1016/j.jtbi.2004.01.008.
     """
     if method not in ["original", "fastSNP", "potentials"]:
         raise ValueError(f"unsupported method: {method}")
 
     zero_cutoff = normalize_cutoff(model, zero_cutoff)
 
+    if flux_threshold is not None and (
+        not np.isfinite(flux_threshold) or flux_threshold <= 0
+    ):
+        raise ValueError("`flux_threshold` must be positive and finite.")
+
     if reactions is None and method != "original":
         reactions = find_cyclic_reactions(model, zero_cutoff=zero_cutoff)[0]
-
-    reactions_to_constrain = [
-        i for i, r in enumerate(model.reactions) if not r.boundary
+    selected = None if reactions is None else set(reactions)
+    constrained_reactions = [
+        r
+        for r in model.reactions
+        if not r.boundary and (selected is None or r.id in selected)
     ]
-    if reactions is not None:
-        reactions_set = set(reactions)
-        reactions_to_constrain = [
-            i
-            for i, r in enumerate(model.reactions)
-            if not r.boundary and r.id in reactions_set
-        ]
-
-    if not reactions_to_constrain:
+    if not constrained_reactions:
         return
 
-    s_int = create_stoichiometric_matrix(model)[:, np.array(reactions_to_constrain)]
-    s_int = s_int[(np.abs(s_int) > zero_cutoff).any(axis=1)]
-    constrained_reactions = [model.reactions[i] for i in reactions_to_constrain]
-
-    max_bound = max(1000.0, max(max(abs(b) for b in r.bounds) for r in model.reactions))
-    if np.isinf(max_bound):
+    max_bound = max(abs(b) for r in constrained_reactions for b in r.bounds)
+    if not np.isfinite(max_bound):
         raise ValueError(
             "Loopless constraints require finite reaction bounds. Infinite "
             "bounds can be replaced with `cobra.manipulation.clip_reaction_bounds`."
         )
-
     if flux_threshold is not None:
-        _warn_about_integrality_tolerance(model, flux_threshold, max_bound)
+        _warn_if_flux_threshold_too_small(model, flux_threshold, max_bound)
 
     if method == "potentials":
-        energies = add_potential_energies(model, s_int, zero_cutoff)
+        energies = add_potential_energies(model, constrained_reactions, zero_cutoff)
     else:
+        indices = [model.reactions.index(r) for r in constrained_reactions]
+        s_int = create_stoichiometric_matrix(model)[:, indices]
+        s_int = s_int[(np.abs(s_int) > zero_cutoff).any(axis=1)]
         if method == "original":
             n_int = nullspace(s_int).T
             if reactions is None:
@@ -176,10 +164,10 @@ def add_loopless(
         )
 
     if flux_threshold is None:
-        add_indicators(model, constrained_reactions, energies, max_bound)
+        add_indicators(model, constrained_reactions, energies)
     else:
         add_directional_indicators(
-            model, constrained_reactions, energies, max_bound, flux_threshold
+            model, constrained_reactions, energies, flux_threshold
         )
 
 
