@@ -60,62 +60,55 @@ def _create_find_cyclic_reactions_problem(
 def find_cyclic_reactions(
     model: "Model",
     zero_cutoff: Optional[float] = None,
-    bound: float = 1e4,
+    bound: float = 1e3,
     method: str = "optimized",
     required_stop_checks_num: int = 3,
 ) -> Tuple[List[str], List[Tuple[bool, bool]]]:
-    """Find reactions, that can be in a loop in a steady state flux distribution.
+    """Find internal reactions and flux directions that can form cycles.
 
     Parameters
     ----------
     model : cobra.Model
-        The metabolic model to analyze.
+        The model to analyze.
     zero_cutoff : float, optional
-        The cutoff value to consider a flux as zero.
-        The default uses the `model.tolerance` (default None).
+        Treat fluxes with an absolute value at or below this cutoff as
+        zero. Defaults to `model.tolerance`.
     bound : float, optional
-        The bound for the reaction fluxes in the optimization problem.
-        (default is 1e4).
+        Maximum absolute flux in the cycle search (default 1000).
     method : str, optional
-        The method to use for finding cyclic reactions.
-        Options are "optimized" (default) or "basic".
-        See notes for details.
+        Use "optimized" (default) or "basic". See Notes for details.
     required_stop_checks_num : int, optional
-        This parameter is used only for the "optimized" method.
-        The number of random checks to pass to prove that all cyclic
-        reactions were found. (default is 3).
+        The "optimized" method stops after this many consecutive random
+        checks find no new cyclic reactions (default 3).
 
     Returns
     -------
-    A tuple containing two lists:
-        - A list of reaction IDs that can be part of a loop.
-        - A list of tuples indicating the possible directions of
-          reactions from the first list in the loop.
-          Each tuple contains two boolean values: (can_be_negative, can_be_positive).
+    list of str
+        IDs of reactions that can form cycles.
+    list of tuple of bool
+        One pair per reaction ID, in the same order. The first value
+        indicates whether the reverse direction can form a cycle.
+        The second value refers to the forward direction.
 
     Notes
     -----
-    This function considers only the stoichiometric matrix and reaction directions.
-    Any other constraints present in the model are ignored.
-    * If a reaction is identified as cyclic, there may still be no feasible loop
-      when taking into account all bounds and additional constraints.
-    * However, if a reaction is identified as non-cyclic, it cannot participate
-      in any loop in a steady-state flux distribution.
+    The search uses stoichiometry and allowed flux directions. It ignores
+    the magnitude of the reaction bounds and any additional constraints.
+    These constraints can rule out a cycle that the search finds.
 
-    The "basic" method for each reaction and direction checks if it can be a part of
-    a loop by optimizing linear programming problem.
-
-    The "optimized" method uses a faster randomized approach to firstly find all
-    reactions that can be part of a loop and then checks their directions. This method
-    usually works at least 2 times faster than the "basic" method.
-    The `required_stop_checks_num` parameter is used to descrease the probability
-    of missing some cyclic reactions.
+    The "basic" method checks each allowed direction separately.
+    The "optimized" method uses random linear objectives to find cyclic
+    reactions. It then checks their remaining directions. Increasing
+    `required_stop_checks_num` reduces the chance of missing a reaction.
     """
 
     if method not in ["optimized", "basic"]:
         raise ValueError(
             "The `method` parameter must be either 'optimized' or 'basic'."
         )
+
+    if not np.isfinite(bound) or bound <= 0:
+        raise ValueError("The `bound` parameter must be positive and finite.")
 
     if required_stop_checks_num < 1:
         raise ValueError(
@@ -165,20 +158,20 @@ def find_cyclic_reactions(
                 lp.objective.direction = dir
                 lp.optimize()
 
-                sutil.check_solver_status(lp.status)
+                sutil.check_solver_status(lp.status, raise_error=True)
 
-                if abs(lp.objective.value) > zero_cutoff:
-                    remove_coef = {}
-                    for i in range(n):
-                        if not is_cyclic[i] and abs(q_list[i].primal) > zero_cutoff:
-                            is_cyclic[i] = True
-                            cyclic_reactions_num += 1
-                            remove_coef[q_list[i]] = 0
-                            if q_list[i].primal > zero_cutoff:
-                                can_positive[i] = True
-                            else:
-                                can_negative[i] = True
+                remove_coef = {}
+                for i in range(n):
+                    if not is_cyclic[i] and abs(q_list[i].primal) > zero_cutoff:
+                        is_cyclic[i] = True
+                        cyclic_reactions_num += 1
+                        remove_coef[q_list[i]] = 0
+                        if q_list[i].primal > zero_cutoff:
+                            can_positive[i] = True
+                        else:
+                            can_negative[i] = True
 
+                if len(remove_coef) > 0:
                     found_cyclic = True
                     lp.objective.set_linear_coefficients(remove_coef)
                     stop_checks_num = 0
@@ -209,7 +202,7 @@ def find_cyclic_reactions(
             )
 
             lp.optimize()
-            sutil.check_solver_status(lp.status)
+            sutil.check_solver_status(lp.status, raise_error=True)
 
             if lp.objective.value > zero_cutoff:
                 if dir == "max":

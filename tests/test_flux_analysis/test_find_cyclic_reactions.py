@@ -52,3 +52,10 @@ def test_find_cyclic_reactions_no_internal(method: str, boundary_only: bool) -> 
         model.add_reactions([uptake, drain])
 
     assert find_cyclic_reactions(model, method=method) == ([], [])
+
+
+@pytest.mark.parametrize("bound", [0, -1, float("inf"), float("nan")])
+def test_find_cyclic_reactions_invalid_bound(model: Model, bound: float) -> None:
+    """Reject bounds that cannot represent a finite nonzero cycle."""
+    with pytest.raises(ValueError, match="bound"):
+        find_cyclic_reactions(model, bound=bound)

@@ -3,6 +3,7 @@
 from ast import NodeTransformer
 from functools import partial
 from itertools import chain
+from math import isfinite
 from typing import TYPE_CHECKING, Dict
 
 from cobra.util import get_context
@@ -92,6 +93,30 @@ def escape_ID(model: "Model") -> None:
         if rxn.gpr is not None:
             gene_renamer.visit(rxn.gpr)
     model.repair()
+
+
+def clip_reaction_bounds(model: "Model", max_bound: float) -> None:
+    """Clip each reaction bound in the model to [-max_bound, max_bound].
+
+    This function changes the model in place. If both bounds exceed
+    `max_bound`, it fixes the flux at `max_bound`. If both fall below
+    `-max_bound`, it fixes the flux at `-max_bound`. Use a model context
+    to make the change temporary.
+
+    Parameters
+    ----------
+    model : cobra.Model
+        The model to modify.
+    max_bound : float
+        Maximum absolute value of each bound. Must be finite and nonnegative.
+    """
+    if not isfinite(max_bound) or max_bound < 0:
+        raise ValueError("max_bound must be finite and non-negative.")
+
+    for reaction in model.reactions:
+        lower_bound = min(max(reaction.lower_bound, -max_bound), max_bound)
+        upper_bound = min(max(reaction.upper_bound, -max_bound), max_bound)
+        reaction.bounds = (lower_bound, upper_bound)
 
 
 class _Renamer(NodeTransformer):

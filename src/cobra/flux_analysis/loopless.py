@@ -1,6 +1,7 @@
 """Provide functions to remove thermodynamically infeasible loops."""
 
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
+from warnings import warn
 
 import numpy as np
 from optlang.symbolics import Zero
@@ -10,10 +11,39 @@ from ..util import create_stoichiometric_matrix, nullspace
 from .fast_snp import nullspace_fast_snp
 from .find_cyclic_reactions import find_cyclic_reactions
 from .helpers import normalize_cutoff
+from .loopless_constraints import (
+    add_directional_indicators,
+    add_indicators,
+    add_metabolite_potentials,
+    add_nullspace_energies,
+)
 
 
 if TYPE_CHECKING:
     from cobra import Model, Reaction, Solution
+
+
+def _warn_if_flux_threshold_too_small(
+    model: "Model", flux_threshold: float, max_bound: float
+) -> None:
+    """Warn if the solver can treat an active direction as inactive."""
+    tolerance = getattr(model.solver.configuration.tolerances, "integrality", None)
+    if tolerance is None:
+        reason = "The solver does not report its integrality tolerance."
+    elif max_bound * tolerance >= 0.5 * flux_threshold:
+        reason = (
+            "The solver may treat a reaction as inactive even when it carries "
+            f"a flux of up to {max_bound * tolerance:g}."
+        )
+    else:
+        return
+    warn(
+        f"{reason} Please check that the maximum absolute reaction bound "
+        f"({max_bound:g}) times the solver's integrality tolerance is well "
+        f"below flux_threshold ({flux_threshold:g}). See add_loopless for details.",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def add_loopless(
@@ -21,38 +51,49 @@ def add_loopless(
     zero_cutoff: Optional[float] = None,
     method: str = "fastSNP",
     reactions: Optional[List[str]] = None,
+    flux_threshold: Optional[float] = None,
 ) -> None:
-    """Modify a model so all feasible flux distributions are loopless.
+    """Add constraints to exclude internal cycles.
 
-    It adds variables and constraints to a model which will disallow flux
-    distributions with loops. This function *will* modify your model.
-
-    The used formulation is described in [1]_. If `method` is set to
-    "fastSNP", it uses a faster implementation based on the Fast-SNP
-    algorithm [2]_.
-
-    In most cases you probably want to use the much faster
-    `loopless_solution`. May be used in cases where you want to add complex
-    constraints and objecives (for instance quadratic objectives) to the
-    model afterwards or use an approximation of Gibbs free energy directions
-    in your model.
+    This function changes the model in place. To remove cycles from a single
+    flux distribution, use :func:`loopless_solution` instead.
 
     Parameters
     ----------
     model : cobra.Model
-        The model to which to add the constraints.
+        The model to constrain.
     zero_cutoff : positive float, optional
-        Cutoff used for null space. Coefficients with an absolute value
-        smaller than `zero_cutoff` are considered to be zero. The default
-        uses the `model.tolerance` (default None).
-    method : str, "original" or "fastSNP", optional
-        The method to use for finding the null space. The "original" method
-        uses the original method from [1]_, while "fastSNP" uses a faster
-        implementation based on the FastSNP algorithm. The "fastSNP" method
-        is much faster and should be used in most cases.
+        Treat coefficients with an absolute value at or below this cutoff
+        as zero. Defaults to `model.tolerance`.
+    method : str, "original", "fastSNP", or "potentials", optional
+        The "original" method uses a nullspace basis [1]_. The default
+        method, "fastSNP", computes a sparse basis [2]_. The "potentials"
+        method computes reaction energies from metabolite potentials [3]_.
     reactions : list of str, optional
-        The list of reaction IDs to constrain. All cycles within these
-        reactions will be removed. If `None`, all reactions will be constrained.
+        Limit the constraints to the internal reactions in this list of
+        reaction IDs. By default, the method selects internal reactions
+        that can participate in cycles.
+    flux_threshold : positive float, optional
+        Set the minimum absolute flux for each active reaction in the
+        selection. For example, with a threshold of 5, a reaction can carry
+        zero flux or a flux of at least 5 in either allowed direction.
+
+        With a threshold, each reaction has one binary indicator per
+        direction. An indicator of 1 requires at least `flux_threshold` in
+        that direction. An indicator of 0 requires zero flux in that
+        direction. By default, one indicator sets the direction and
+        there is no minimum absolute flux.
+
+    Notes
+    -----
+    The solver can treat a small positive indicator as zero. The reaction
+    can then carry flux up to the absolute reaction bound times the
+    integrality tolerance. Keep this product well below `flux_threshold`.
+    You can increase `flux_threshold`, tighten the integrality tolerance
+    or reduce the bounds with :func:`cobra.manipulation.clip_reaction_bounds`.
+
+    The auxiliary reaction energies specify the flux directions. Their
+    absolute values cannot exceed 1000, regardless of the flux bounds.
 
     References
     ----------
@@ -63,91 +104,72 @@ def add_loopless(
     .. [2] Fast-SNP: a fast matrix pre-processing algorithm for efficient
        loopless flux optimization of metabolic models. Saa PA, Nielsen LK.
        Bioinformatics. 2016 Dec;32(24):3807–3814. doi: 10.1093/bioinformatics/btw555.
+    .. [3] Thermodynamic constraints for biochemical networks.
+       Beard DA, Babson E, Curtis E, Qian H. J Theor Biol.
+       2004 Jun 7;228(3):327-33. doi: 10.1016/j.jtbi.2004.01.008.
     """
-    if method not in ["original", "fastSNP"]:
+    if method not in ["original", "fastSNP", "potentials"]:
         raise ValueError(f"unsupported method: {method}")
 
     zero_cutoff = normalize_cutoff(model, zero_cutoff)
 
-    if reactions is None and method == "fastSNP":
+    if flux_threshold is not None and (
+        not np.isfinite(flux_threshold) or flux_threshold <= 0
+    ):
+        raise ValueError("`flux_threshold` must be positive and finite.")
+
+    if reactions is None and method != "original":
         reactions = find_cyclic_reactions(model, zero_cutoff=zero_cutoff)[0]
-
-    reactions_to_constrain = [
-        i for i, r in enumerate(model.reactions) if not r.boundary
+    selected = None if reactions is None else set(reactions)
+    constrained_reactions = [
+        r
+        for r in model.reactions
+        if not r.boundary and (selected is None or r.id in selected)
     ]
-    if reactions is not None:
-        reactions_set = set(reactions)
-        reactions_to_constrain = [
-            i
-            for i, r in enumerate(model.reactions)
-            if not r.boundary and r.id in reactions_set
-        ]
-
-    if not reactions_to_constrain:
+    if not constrained_reactions:
         return
 
-    s_int = create_stoichiometric_matrix(model)[:, np.array(reactions_to_constrain)]
-
-    if method == "original":
-        n_int = nullspace(s_int).T
-    elif method == "fastSNP":
-        bounds_int = np.array(
-            [model.reactions[i].bounds for i in reactions_to_constrain]
+    max_bound = max(abs(b) for r in constrained_reactions for b in r.bounds)
+    if not np.isfinite(max_bound):
+        raise ValueError(
+            "Loopless constraints require finite reaction bounds. Infinite "
+            "bounds can be replaced with `cobra.manipulation.clip_reaction_bounds`."
         )
-        directions_int = np.sign(bounds_int)
-        v_bound = np.max(np.abs(bounds_int))
-        n_int = nullspace_fast_snp(
-            model.problem,
-            s_int,
-            directions_int,
-            v_bound=v_bound,
-            zero_cutoff=zero_cutoff,
-        ).T
+    if flux_threshold is not None:
+        _warn_if_flux_threshold_too_small(model, flux_threshold, max_bound)
+
+    if method == "potentials":
+        energies = add_metabolite_potentials(model, constrained_reactions, zero_cutoff)
     else:
-        raise ValueError(f"unsupported method: {method}")
-
-    max_bound = max(max(abs(b) for b in r.bounds) for r in model.reactions)
-    prob = model.problem
-
-    # Add indicator variables and new constraints
-    to_add = []
-    for i, ridx in enumerate(reactions_to_constrain):
-        if not (np.abs(n_int[:, i]) > zero_cutoff).any():
-            continue
-
-        rxn = model.reactions[ridx]
-        # indicator variable a_i
-        indicator = prob.Variable(f"indicator_{rxn.id}", type="binary")
-        # -M*(1 - a_i) <= v_i <= M*a_i
-        on_off_constraint = prob.Constraint(
-            rxn.flux_expression - max_bound * indicator,
-            lb=-max_bound,
-            ub=0,
-            name=f"on_off_{rxn.id}",
+        indices = [model.reactions.index(r) for r in constrained_reactions]
+        s_int = create_stoichiometric_matrix(model)[:, indices]
+        s_int = s_int[(np.abs(s_int) > zero_cutoff).any(axis=1)]
+        if method == "original":
+            n_int = nullspace(s_int).T
+            if reactions is None:
+                # Reactions outside of the nullspace cannot be part of a loop.
+                in_nullspace = (np.abs(n_int) > zero_cutoff).any(axis=0)
+                n_int = n_int[:, in_nullspace]
+                constrained_reactions = [
+                    rxn
+                    for rxn, keep in zip(constrained_reactions, in_nullspace)
+                    if keep
+                ]
+        else:
+            directions_int = np.sign([rxn.bounds for rxn in constrained_reactions])
+            n_int = nullspace_fast_snp(
+                model.problem, s_int, directions_int, zero_cutoff=zero_cutoff
+            ).T
+        energies = add_nullspace_energies(
+            model, constrained_reactions, n_int, zero_cutoff
         )
-        # -(max_bound + 1) * a_i + 1 <= G_i <= -(max_bound + 1) * a_i + 1000
-        delta_g = prob.Variable(f"delta_g_{rxn.id}")
-        delta_g_range = prob.Constraint(
-            delta_g + (max_bound + 1) * indicator,
-            lb=1,
-            ub=max_bound,
-            name=f"delta_g_range_{rxn.id}",
+
+    if flux_threshold is None:
+        add_indicators(model, constrained_reactions, energies)
+    else:
+        add_directional_indicators(
+            model, constrained_reactions, energies, flux_threshold
         )
-        to_add.extend([indicator, on_off_constraint, delta_g, delta_g_range])
-
-    model.add_cons_vars(to_add)
-
-    # Add nullspace constraints for G_i
-    for i, row in enumerate(n_int):
-        name = f"nullspace_constraint_{str(i)}"
-        nullspace_constraint = prob.Constraint(Zero, lb=0, ub=0, name=name)
-        model.add_cons_vars([nullspace_constraint])
-        coefs = {
-            model.variables[f"delta_g_{model.reactions[ridx].id}"]: row[i]
-            for i, ridx in enumerate(reactions_to_constrain)
-            if abs(row[i]) > zero_cutoff
-        }
-        model.constraints[name].set_linear_coefficients(coefs)
 
 
 def _add_cycle_free(model: "Model", fluxes: Dict[str, float]) -> None:
@@ -167,7 +189,8 @@ def _add_cycle_free(model: "Model", fluxes: Dict[str, float]) -> None:
     )
     objective_vars = []
     for rxn in model.reactions:
-        flux = fluxes[rxn.id]
+        # The solver may violate the bounds within its tolerance.
+        flux = min(max(fluxes[rxn.id], rxn.lower_bound), rxn.upper_bound)
         if rxn.boundary:
             rxn.bounds = (flux, flux)
             continue
@@ -264,37 +287,29 @@ def loopless_fva_iter(
     reaction: "Reaction",
     solution: bool = False,
     zero_cutoff: Optional[float] = None,
-) -> Union[float, Dict[str, float]]:
-    """Plugin to get a loopless FVA solution from single FVA iteration.
+) -> Union[float, "Solution"]:
+    """Use CycleFreeFlux to remove cycles from one FVA solution.
 
-    Assumes the following about `model` and `reaction`:
-    1. The model objective is set to be `reaction`.
-    2. The model has been optimized and contains the minimum/maximum flux
-       for `reaction`.
-    3. The model contains an auxiliary variable called "fva_old_objective"
-       denoting the previous objective.
+    Set `reaction` as the model objective and minimize or maximize its flux
+    before you call this function.
 
     Parameters
     ----------
     model : cobra.Model
-        The model to be used.
+        The model with the optimal solution.
     reaction : cobra.Reaction
-        The reaction currently minimized/maximized.
+        The reaction you optimized.
     solution : bool, optional
-        Whether to return the entire solution or only the minimum/maximum
-        for `reaction` (default False).
+        Set to True to return the full solution (default False).
     zero_cutoff : positive float, optional
-        Cutoff used for loop removal. Fluxes with an absolute value smaller
-        than `zero_cutoff` are considered to be zero. The default is to use
-        `model.tolerance` (default None).
+        Treat fluxes with an absolute value below this cutoff as zero
+        when removing cycles. Defaults to `model.tolerance`.
 
     Returns
     -------
-    single float or dict of {str: float}
-        Returns the minimized/maximized flux through `reaction` if
-        `solution` is False. Otherwise, returns a loopless flux
-        solution object containing the minimum/maximum flux for `reaction`.
-
+    float or cobra.Solution
+        The flux through `reaction` after cycle removal, or the full
+        solution if `solution` is True.
     """
     zero_cutoff = normalize_cutoff(model, zero_cutoff)
 
@@ -302,40 +317,29 @@ def loopless_fva_iter(
     sol = get_solution(model)
     objective_dir = model.objective.direction
 
-    # Handle a suddenly infeasible solution,
-    # usually due to numerical instability
-    if current is None:
-        return None
-
-    # boundary reactions can not be part of cycles
-    if reaction.boundary:
-        if solution:
-            return sol
-        else:
-            return current
+    # A boundary reaction cannot form a cycle. Other reactions in the
+    # same solution can still form cycles.
+    if reaction.boundary and not solution:
+        return current
 
     with model:
         _add_cycle_free(model, sol.fluxes)
-        model.slim_optimize()
+        model.slim_optimize(error_value=None)
 
-        # If the previous optimum is maintained in the loopless solution it was
-        # loopless and we are done
+        # Cycle removal preserved the optimum if the flux did not change.
         if abs(reaction.flux - current) < zero_cutoff:
             if solution:
-                return sol
+                return get_solution(model)
             return current
 
-        # If previous optimum was not in the loopless solution create a new
-        # almost loopless solution containing only loops including the current
-        # reaction. Than remove all of those loops.
+        # Restore the original flux to identify the cycles it requires.
         ll_sol = get_solution(model).fluxes
         reaction.bounds = (current, current)
-        model.slim_optimize()
+        model.slim_optimize(error_value=None)
         almost_ll_sol = get_solution(model).fluxes
 
     with model:
-        # find the reactions with loops using the current reaction and remove
-        # the loops
+        # Block reactions that became active when we restored the flux.
         for rxn in model.reactions:
             rid = rxn.id
             if (abs(ll_sol[rid]) < zero_cutoff) and (
@@ -344,9 +348,9 @@ def loopless_fva_iter(
                 rxn.bounds = max(0, rxn.lower_bound), min(0, rxn.upper_bound)
 
         if solution:
-            best = model.optimize()
+            best = model.optimize(raise_error=True)
         else:
-            model.slim_optimize()
+            model.slim_optimize(error_value=None)
             best = reaction.flux
     model.objective.direction = objective_dir
     return best
