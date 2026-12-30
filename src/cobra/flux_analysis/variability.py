@@ -20,8 +20,8 @@ from .loopless import loopless_fva_iter
 from .loopless_fva import (
     ClippedFluxScreening,
     copy_with_loopless_constraints,
-    fva_requires_loopless_for_all_directions,
-    get_loopless_bound,
+    get_verified_loopless_bound,
+    requires_loopless_for_all_directions,
 )
 
 
@@ -145,7 +145,9 @@ class _FVAWorker:
                 else:
                     value = loopless_fva_iter(model, reaction)
             elif reaction_id in self.loopless_reactions:
-                value, fluxes = get_loopless_bound(model, reaction_id, self.all_fluxes)
+                value, fluxes = get_verified_loopless_bound(
+                    model, reaction_id, self.all_fluxes
+                )
             else:
                 value = model.objective.value
                 if self.all_fluxes:
@@ -168,7 +170,7 @@ def _fva_step(reaction_id: str) -> Tuple[str, float, Optional[pd.Series]]:
     return _worker.optimize(reaction_id)
 
 
-def _parse_reaction_requests(
+def _parse_reaction_list(
     model: "Model",
     reaction_list: Optional[
         List[Union["Reaction", str, Tuple[Union["Reaction", str], str]]]
@@ -537,7 +539,7 @@ def flux_variability_analysis(
             "`abs_flux_clip` must be finite and greater than `model.tolerance`."
         )
 
-    reaction_ids, requested = _parse_reaction_requests(model, reaction_list)
+    reaction_ids, requested = _parse_reaction_list(model, reaction_list)
 
     if processes is None:
         processes = configuration.processes
@@ -566,7 +568,7 @@ def flux_variability_analysis(
         _add_objective_bounds(model, loopless_model, fraction_of_optimum, pfba_factor)
         if use_loopless_constraints and (
             all_fluxes
-            or fva_requires_loopless_for_all_directions(
+            or requires_loopless_for_all_directions(
                 model, cyclic_reactions, cyclic_directions
             )
         ):

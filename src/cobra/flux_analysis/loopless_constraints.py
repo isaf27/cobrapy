@@ -57,7 +57,7 @@ def add_nullspace_energies(
     return [{energy: 1.0} for energy in energies]
 
 
-def add_potential_energies(
+def add_metabolite_potentials(
     model: "Model", reactions: List["Reaction"], zero_cutoff: float
 ) -> List[Dict["Variable", float]]:
     """Express reaction energies as G = S_int.T @ potentials.

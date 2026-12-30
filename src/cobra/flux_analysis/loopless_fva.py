@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from cobra import Model
 
 
-def _matches_metabolite_stoichiometry(
+def _constraint_matches_stoichiometry(
     model: "Model",
     constraint: "optlang.interface.Constraint",
     coefficients: Dict["optlang.interface.Variable", float],
@@ -39,7 +39,7 @@ def _matches_metabolite_stoichiometry(
     return coefficients == expected
 
 
-def fva_requires_loopless_for_all_directions(
+def requires_loopless_for_all_directions(
     model: "Model",
     cyclic_reactions: List[str],
     cyclic_directions: List[Tuple[bool, bool]],
@@ -91,7 +91,7 @@ def fva_requires_loopless_for_all_directions(
             return True
         coefficients = constraint.get_linear_coefficients(constraint.variables)
         cyclic_terms = cyclic_variables.intersection(coefficients)
-        if not cyclic_terms or _matches_metabolite_stoichiometry(
+        if not cyclic_terms or _constraint_matches_stoichiometry(
             model, constraint, coefficients
         ):
             continue
@@ -114,7 +114,7 @@ def copy_with_loopless_constraints(
     return loopless_model
 
 
-def get_loopless_bound(
+def get_verified_loopless_bound(
     model: "Model", reaction_id: str, all_fluxes: bool
 ) -> Tuple[float, Optional["Series"]]:
     """Recheck a flux bound if its sign disagrees with the binary indicator.

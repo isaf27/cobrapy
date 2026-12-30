@@ -14,8 +14,8 @@ from .helpers import normalize_cutoff
 from .loopless_constraints import (
     add_directional_indicators,
     add_indicators,
+    add_metabolite_potentials,
     add_nullspace_energies,
-    add_potential_energies,
 )
 
 
@@ -139,7 +139,7 @@ def add_loopless(
         _warn_if_flux_threshold_too_small(model, flux_threshold, max_bound)
 
     if method == "potentials":
-        energies = add_potential_energies(model, constrained_reactions, zero_cutoff)
+        energies = add_metabolite_potentials(model, constrained_reactions, zero_cutoff)
     else:
         indices = [model.reactions.index(r) for r in constrained_reactions]
         s_int = create_stoichiometric_matrix(model)[:, indices]

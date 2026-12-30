@@ -39,7 +39,7 @@ class BlockedReactionsResult(List[str]):
         self.reverse_blocked = reverse_blocked
 
 
-def _warn_near_zero_cutoff_fluxes(flux_span: "DataFrame", zero_cutoff: float) -> None:
+def _warn_if_flux_near_cutoff(flux_span: "DataFrame", zero_cutoff: float) -> None:
     """Warn if FVA results are close to the blocked reaction cutoff."""
     lower_bound = zero_cutoff / _CUTOFF_FACTOR
     upper_bound = _CUTOFF_FACTOR * zero_cutoff
@@ -197,7 +197,7 @@ def find_blocked_reactions(
             processes=processes,
         )
         flux_span = flux_span.loc[reaction_ids]
-        _warn_near_zero_cutoff_fluxes(flux_span, zero_cutoff)
+        _warn_if_flux_near_cutoff(flux_span, zero_cutoff)
 
         # Skipped directions are active. Their NaN bounds make both
         # comparisons below return False.
