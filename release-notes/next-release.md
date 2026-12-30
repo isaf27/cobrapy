@@ -15,7 +15,7 @@
 ## Fixes
 
 - With `loopless="fastSNP"`, `flux_variability_analysis` now excludes cycles when it sets limits on the objective (`fraction_of_optimum`) and total flux (`pfba_factor`).
-- In loopless mode, `flux_variability_analysis` now checks whether removing a cycle could violate other constraints. This fixes incorrect flux bounds for reactions outside the cycle.
+- In loopless mode, `flux_variability_analysis` now checks whether removing cycles could violate other constraints. This fixes incorrect flux bounds for non-cyclic reactions.
 - `find_blocked_reactions` no longer sets a bound of zero on the model objective.
 - `find_cyclic_reactions` now uses a default search bound of 1,000 instead of 10,000 to improve numerical stability.
 
