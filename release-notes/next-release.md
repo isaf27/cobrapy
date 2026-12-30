@@ -6,10 +6,10 @@
 - In `add_loopless`, use `flux_threshold` to set the minimum absolute flux for active reactions. Each constrained reaction then has a separate binary indicator for each direction.
 - Flux variability analysis (FVA) can now compute just the minimum or maximum flux for a reaction. In `flux_variability_analysis`, add `(reaction, "minimum")` or `(reaction, "maximum")` to `reaction_list`.
 - By default, `flux_variability_analysis` keeps the model objective at its optimum. Set `fraction_of_optimum=None` to allow any feasible objective value.
-- The new `abs_flux_clip` parameter in `flux_variability_analysis` limits the reported flux range without changing the model. For example, `abs_flux_clip=0.1` clips `[-2, 5]` to `[-0.1, 0.1]`. FVA can save time by stopping each search at the limit.
-- `find_blocked_reactions` can now exclude internal cycles. With `loopless="fastSNP"` or `loopless="potentials"`, it treats a direction as blocked if it can carry flux only in a cycle.
+- In `flux_variability_analysis`, `abs_flux_clip` sets the maximum absolute value of each reported flux bound. FVA can stop each search at that limit.
+- `find_blocked_reactions` now accepts `loopless="fastSNP"` or `loopless="potentials"` to exclude internal cycles.
 - `find_blocked_reactions` returns the IDs of reactions blocked in both directions. The new `forward_blocked` and `reverse_blocked` attributes list the IDs blocked in each direction.
-- `find_blocked_reactions` now clips flux bounds to `[-0.1, 0.1]` by default (`abs_flux_clip=0.1`). `zero_cutoff` determines whether a direction is blocked.
+- In `find_blocked_reactions`, `abs_flux_clip` defaults to `0.1`. `zero_cutoff` determines whether a direction is blocked.
 - `cobra.manipulation.clip_reaction_bounds(model, max_bound)` limits each reaction bound to `[-max_bound, max_bound]`. It changes the model in place.
 
 ## Fixes
