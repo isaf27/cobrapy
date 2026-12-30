@@ -1,4 +1,4 @@
-"""Provide a function to find blocked reactions in a model."""
+"""Find blocked reactions and blocked flux directions."""
 
 import logging
 from math import isfinite
@@ -19,18 +19,18 @@ _CUTOFF_FACTOR = 10
 
 
 class BlockedReactionsResult(List[str]):
-    """List of the identifiers of reactions that are blocked in both directions.
+    """List the IDs of reactions blocked in both directions.
 
     Attributes
     ----------
     forward_blocked : list of str
-        Identifiers of reactions that cannot carry positive flux.
+        IDs of reactions blocked in the forward direction.
     reverse_blocked : list of str
-        Identifiers of reactions that cannot carry negative flux.
+        IDs of reactions blocked in the reverse direction.
     """
 
     def __init__(self, forward_blocked: List[str], reverse_blocked: List[str]) -> None:
-        """Initialize the list from the reactions blocked in each direction."""
+        """Keep the IDs that appear in both lists."""
         reverse_blocked_set = set(reverse_blocked)
         super().__init__(
             rxn_id for rxn_id in forward_blocked if rxn_id in reverse_blocked_set
@@ -89,32 +89,33 @@ def find_blocked_reactions(
 ) -> "BlockedReactionsResult":
     """Find reactions that cannot carry flux in one or both directions.
 
-    A direction is blocked if the largest attainable flux in that direction
-    is below `zero_cutoff`. The search uses the exchange bounds of the model
-    unless `open_exchanges` is set. It does not impose an objective bound.
+    A direction is blocked if the reaction cannot carry a flux of at least
+    `zero_cutoff` in that direction. The search uses the current exchange
+    bounds unless you set `open_exchanges=True`. It does not add a bound
+    on the model objective.
 
     Parameters
     ----------
     model : cobra.Model
         The model to analyze.
     reaction_list : list of cobra.Reaction or str, optional
-        List of reactions to consider, the default includes all model
-        reactions (default None).
+        Reactions or reaction IDs to check. By default, check all reactions.
     zero_cutoff : float, optional
-        Minimum flux magnitude considered active (default `model.tolerance`).
+        Minimum absolute flux that counts as active (default `model.tolerance`).
     open_exchanges : bool, optional
         Allow uptake and secretion through all exchanges (default False).
         Sink and demand reactions keep their bounds.
     processes : int, optional
         Number of processes for FVA. Defaults to the global configuration.
     loopless : str, "fastSNP" or "potentials", optional
-        Exclude internal cycles using the selected loopless formulation.
-        A direction that can carry flux only in a cycle then counts as
-        blocked (default None).
+        Exclude internal cycles. With either method, a direction is blocked
+        if it can carry flux only in a cycle. The default is None.
     abs_flux_clip : float, optional
-        Limit the flux bounds computed internally by FVA to this magnitude
-        (default 0.1). Must be at least `zero_cutoff` and greater than
-        `model.tolerance`. Pass None to compute the full bounds.
+        Limit the absolute flux that FVA reports during the search
+        (default 0.1). Once the flux reaches `zero_cutoff` in a direction,
+        the exact bound no longer matters for that direction.
+        Use a finite limit at least as large as `zero_cutoff` and greater
+        than `model.tolerance`. Pass None to compute the full bounds.
 
     Returns
     -------
@@ -126,13 +127,14 @@ def find_blocked_reactions(
     Raises
     ------
     cobra.exceptions.Infeasible
-        If there is no feasible flux distribution under the chosen constraints.
+        If no flux distribution satisfies the constraints.
 
     Notes
     -----
     To compare several cutoffs, run :func:`flux_variability_analysis` once
-    with `fraction_of_optimum=None` and compare the resulting bounds with
-    each cutoff. Choose a clip at least as large as the largest cutoff.
+    with `fraction_of_optimum=None` and compare the bounds with each cutoff.
+    If you set `abs_flux_clip`, use a value at least as large as the
+    largest cutoff.
     """
     # variability also re-exports this function for existing callers.
     from .variability import flux_variability_analysis
@@ -173,9 +175,8 @@ def find_blocked_reactions(
         if loopless is None:
             model.slim_optimize(error_value=None)
             solution = get_solution(model, reactions=reaction_list)
-            # Skip directions already carrying flux beyond the range checked
-            # by the cutoff warning. A cyclic flux provides no such evidence
-            # for a loopless analysis.
+            # Skip directions with flux well above the cutoff. In loopless
+            # FVA, this flux could depend on a cycle, so check both directions.
             clear_flux = _CUTOFF_FACTOR * zero_cutoff
             forward_unknown = solution.fluxes[
                 solution.fluxes <= clear_flux
@@ -198,8 +199,8 @@ def find_blocked_reactions(
         flux_span = flux_span.loc[reaction_ids]
         _warn_near_zero_cutoff_fluxes(flux_span, zero_cutoff)
 
-        # A direction is blocked if its flux bound is below the cutoff. Bounds
-        # that were not computed are NaN and compare as False.
+        # Skipped directions are active. Their NaN bounds make both
+        # comparisons below return False.
         forward_blocked = flux_span.index[flux_span["maximum"] < zero_cutoff].tolist()
         reverse_blocked = flux_span.index[flux_span["minimum"] > -zero_cutoff].tolist()
 

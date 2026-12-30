@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 def _warn_if_flux_threshold_too_small(
     model: "Model", flux_threshold: float, max_bound: float
 ) -> None:
-    """Warn when rounding a binary variable to zero can hide appreciable flux."""
+    """Warn if the solver can treat an active direction as inactive."""
     tolerance = getattr(model.solver.configuration.tolerances, "integrality", None)
     if tolerance is None:
         reason = "The solver does not report its integrality tolerance."
@@ -53,46 +53,47 @@ def add_loopless(
     reactions: Optional[List[str]] = None,
     flux_threshold: Optional[float] = None,
 ) -> None:
-    """Add constraints that exclude internal cycles from feasible fluxes.
+    """Add constraints to exclude internal cycles.
 
-    This modifies the model in place. Use :func:`loopless_solution` to remove
-    loops from a single flux distribution without adding integer variables.
+    This function changes the model in place. To remove cycles from a single
+    flux distribution, use :func:`loopless_solution` instead.
 
     Parameters
     ----------
     model : cobra.Model
-        The model to which to add the constraints.
+        The model to constrain.
     zero_cutoff : positive float, optional
-        Cutoff used for null space. Coefficients with an absolute value
-        smaller than `zero_cutoff` are considered to be zero. The default
-        uses the `model.tolerance` (default None).
+        Treat coefficients with an absolute value at or below this cutoff
+        as zero. Defaults to `model.tolerance`.
     method : str, "original", "fastSNP", or "potentials", optional
-        The "original" formulation uses a nullspace basis [1]_. The
-        default "fastSNP" computes a sparse basis with Fast-SNP [2]_.
-        The "potentials" formulation expresses reaction energies as linear
-        combinations of metabolite potentials [3]_.
+        The "original" method uses a nullspace basis [1]_. The default
+        method, "fastSNP", computes a sparse basis [2]_. The "potentials"
+        method computes reaction energies from metabolite potentials [3]_.
     reactions : list of str, optional
-        Restrict loop removal to cycles within these reactions. Each listed
-        internal reaction gets indicators. By default, the method selects
-        internal reactions that can participate in cycles.
+        Limit the constraints to the internal reactions in this list of
+        reaction IDs. By default, the method selects internal reactions
+        that can participate in cycles.
     flux_threshold : positive float, optional
-        Set a minimum absolute flux for active reactions. Each constrained
-        reaction then has one binary indicator per direction. The minimum
-        flux in each direction is `flux_threshold` times its indicator.
-        By default, one indicator controls the sign of the flux and there
-        is no minimum magnitude.
+        Set the minimum absolute flux for each active reaction in the
+        selection. For example, with a threshold of 5, a reaction can carry
+        zero flux or a flux of at least 5 in either allowed direction.
+
+        With a threshold, each reaction has one binary indicator per
+        direction. An indicator of 1 requires at least `flux_threshold` in
+        that direction. An indicator of 0 requires zero flux in that
+        direction. By default, one indicator sets the direction and
+        there is no minimum absolute flux.
 
     Notes
     -----
-    With directional indicators (`flux_threshold` set), the solver can treat
-    a small positive indicator as zero. The corresponding flux can still be
-    as large as the absolute flux bound times the integrality tolerance.
-    Keep this product well below `flux_threshold`. If necessary, increase
-    `flux_threshold`, tighten the integrality tolerance or reduce the maximum
-    bound with :func:`cobra.manipulation.clip_reaction_bounds`.
+    The solver can treat a small positive indicator as zero. The reaction
+    can then carry flux up to the absolute reaction bound times the
+    integrality tolerance. Keep this product well below `flux_threshold`.
+    You can increase `flux_threshold`, tighten the integrality tolerance
+    or reduce the bounds with :func:`cobra.manipulation.clip_reaction_bounds`.
 
-    The auxiliary reaction energies encode the signs of the fluxes. Their
-    absolute values are bounded by 1000, independently of the flux bounds.
+    The auxiliary reaction energies specify the flux directions. Their
+    absolute values cannot exceed 1000, regardless of the flux bounds.
 
     References
     ----------
@@ -287,34 +288,28 @@ def loopless_fva_iter(
     solution: bool = False,
     zero_cutoff: Optional[float] = None,
 ) -> Union[float, "Solution"]:
-    """Plugin to get a loopless FVA solution from single FVA iteration.
+    """Use CycleFreeFlux to remove cycles from one FVA solution.
 
-    Assumes the following about `model` and `reaction`:
-    1. The model objective is set to be `reaction`.
-    2. The model has been optimized and contains the minimum/maximum flux
-       for `reaction`.
+    Set `reaction` as the model objective and minimize or maximize its flux
+    before you call this function.
 
     Parameters
     ----------
     model : cobra.Model
-        The model to be used.
+        The model with the optimal solution.
     reaction : cobra.Reaction
-        The reaction currently minimized/maximized.
+        The reaction you optimized.
     solution : bool, optional
-        Whether to return the entire solution or only the minimum/maximum
-        for `reaction` (default False).
+        Set to True to return the full solution (default False).
     zero_cutoff : positive float, optional
-        Cutoff used for loop removal. Fluxes with an absolute value smaller
-        than `zero_cutoff` are considered to be zero. The default is to use
-        `model.tolerance` (default None).
+        Treat fluxes with an absolute value below this cutoff as zero
+        when removing cycles. Defaults to `model.tolerance`.
 
     Returns
     -------
     float or cobra.Solution
-        Returns the minimized/maximized flux through `reaction` if
-        `solution` is False. Otherwise, returns a loopless flux
-        solution object containing the minimum/maximum flux for `reaction`.
-
+        The flux through `reaction` after cycle removal, or the full
+        solution if `solution` is True.
     """
     zero_cutoff = normalize_cutoff(model, zero_cutoff)
 
@@ -322,7 +317,8 @@ def loopless_fva_iter(
     sol = get_solution(model)
     objective_dir = model.objective.direction
 
-    # boundary reactions can not be part of cycles, but the rest of a solution can
+    # A boundary reaction cannot form a cycle. Other reactions in the
+    # same solution can still form cycles.
     if reaction.boundary and not solution:
         return current
 
@@ -330,24 +326,20 @@ def loopless_fva_iter(
         _add_cycle_free(model, sol.fluxes)
         model.slim_optimize(error_value=None)
 
-        # If the previous optimum is maintained in the loopless solution it was
-        # loopless and we are done
+        # Cycle removal preserved the optimum if the flux did not change.
         if abs(reaction.flux - current) < zero_cutoff:
             if solution:
                 return get_solution(model)
             return current
 
-        # If previous optimum was not in the loopless solution create a new
-        # almost loopless solution containing only loops including the current
-        # reaction. Then remove all of those loops.
+        # Restore the original flux to identify the cycles it requires.
         ll_sol = get_solution(model).fluxes
         reaction.bounds = (current, current)
         model.slim_optimize(error_value=None)
         almost_ll_sol = get_solution(model).fluxes
 
     with model:
-        # find the reactions with loops using the current reaction and remove
-        # the loops
+        # Block reactions that became active when we restored the flux.
         for rxn in model.reactions:
             rid = rxn.id
             if (abs(ll_sol[rid]) < zero_cutoff) and (

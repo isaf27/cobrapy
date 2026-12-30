@@ -30,7 +30,7 @@ def test_clip_reaction_bounds(model: Model) -> None:
 
 
 def test_clip_reaction_bounds_with_context(model: Model) -> None:
-    """Test clipping reaction bounds is reversed with context."""
+    """Restore the original reaction bounds when the model context ends."""
     model.reactions.PGI.bounds = (-5000, 5000)
     original_bounds = model.reactions.list_attr("bounds")
 

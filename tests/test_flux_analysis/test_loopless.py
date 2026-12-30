@@ -67,7 +67,7 @@ def test_loopless_solution_fluxes_within_tolerance(model: Model) -> None:
 def test_loopless_fva_solution_removes_unrelated_cycle(
     ll_test_model: Model, reaction_id: str, mocker
 ) -> None:
-    """Return the cleaned solution even when loop removal preserves the optimum."""
+    """Remove unrelated cycles even when the optimal flux stays the same."""
     model = ll_test_model
     source = Metabolite("source")
     model.reactions.EX_A.add_metabolites({model.metabolites.A: -1, source: 1})
@@ -113,7 +113,7 @@ def test_add_loopless(
 def test_add_loopless_flux_threshold(
     ll_test_model: Model, method: str, reverse: bool
 ) -> None:
-    """A required flux of one must increase in magnitude to meet the threshold."""
+    """The threshold raises the minimum absolute flux from 1 to 5."""
     reaction = ll_test_model.reactions.v1
     reaction.lower_bound = 1
     if reverse:
@@ -203,7 +203,7 @@ def test_add_loopless_given_reactions(ll_test_model: Model, method: str) -> None
 
 
 def test_loopless_threshold_uses_selected_bounds(ll_test_model: Model, recwarn) -> None:
-    """A large exchange bound has no bearing on the directional indicators."""
+    """Ignore exchange bounds when checking the flux threshold."""
     for reaction in ll_test_model.reactions:
         reaction.upper_bound = float("inf") if reaction.boundary else 1
     add_loopless(ll_test_model, method="potentials", flux_threshold=1e-4)

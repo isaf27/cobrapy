@@ -64,46 +64,42 @@ def find_cyclic_reactions(
     method: str = "optimized",
     required_stop_checks_num: int = 3,
 ) -> Tuple[List[str], List[Tuple[bool, bool]]]:
-    """Find internal reactions and directions that can participate in cycles.
+    """Find internal reactions and flux directions that can form cycles.
 
     Parameters
     ----------
     model : cobra.Model
-        The metabolic model to analyze.
+        The model to analyze.
     zero_cutoff : float, optional
-        The cutoff value to consider a flux as zero.
-        The default uses the `model.tolerance` (default None).
+        Treat fluxes with an absolute value at or below this cutoff as
+        zero. Defaults to `model.tolerance`.
     bound : float, optional
-        The bound for the reaction fluxes in the optimization problem.
-        (default is 1e3).
+        Maximum absolute flux in the cycle search (default 1000).
     method : str, optional
-        The method to use for finding cyclic reactions.
-        Options are "optimized" (default) or "basic".
-        See notes for details.
+        Use "optimized" (default) or "basic". See Notes for details.
     required_stop_checks_num : int, optional
-        This parameter is used only for the "optimized" method.
-        Number of consecutive random checks that must find no additional
-        cyclic reactions before the search stops (default 3).
+        The "optimized" method stops after this many consecutive random
+        checks find no new cyclic reactions (default 3).
 
     Returns
     -------
-    A tuple containing two lists:
-        - A list of reaction IDs that can be part of a loop.
-        - A list of tuples indicating the possible directions of
-          reactions from the first list in the loop.
-          Each tuple contains two boolean values: (can_be_negative, can_be_positive).
+    list of str
+        IDs of reactions that can form cycles.
+    list of tuple of bool
+        One pair per reaction ID, in the same order. The first value
+        indicates whether the reverse direction can form a cycle.
+        The second value refers to the forward direction.
 
     Notes
     -----
-    The search uses stoichiometry and the allowed flux directions. It ignores
-    flux magnitudes and additional constraints, so a detected cycle need not
-    be feasible in the full model.
+    The search uses stoichiometry and allowed flux directions. It ignores
+    the magnitude of the reaction bounds and any additional constraints.
+    These constraints can rule out a cycle that the search finds.
 
-    The "basic" method optimizes each allowed direction separately. The
-    "optimized" method first searches for cyclic reactions with random
-    linear objectives, then checks the remaining directions of the reactions
-    it found. Increasing `required_stop_checks_num` reduces the chance of
-    missing a reaction.
+    The "basic" method checks each allowed direction separately.
+    The "optimized" method uses random linear objectives to find cyclic
+    reactions. It then checks their remaining directions. Increasing
+    `required_stop_checks_num` reduces the chance of missing a reaction.
     """
 
     if method not in ["optimized", "basic"]:

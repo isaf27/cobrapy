@@ -9,7 +9,7 @@ from cobra.flux_analysis.loopless_fva import (
 
 
 def test_cycle_removal_with_a_lower_bound(ll_test_model: Model) -> None:
-    """Only constraints that cycle removal can violate require the MILP."""
+    """A lower bound on a cyclic flux can prevent cycle removal."""
     cyclic_reactions, cyclic_directions = find_cyclic_reactions(ll_test_model)
     assert not fva_requires_loopless_for_all_directions(
         ll_test_model, cyclic_reactions, cyclic_directions
@@ -24,7 +24,7 @@ def test_cycle_removal_with_a_lower_bound(ll_test_model: Model) -> None:
 
 
 def test_clipped_flux_screening(ll_test_model: Model) -> None:
-    """Screening finds every direction that carries flux without a loop."""
+    """Only v1 and v2 can reach the threshold without a cycle."""
     cyclic_reactions = find_cyclic_reactions(ll_test_model)[0]
     targets = [
         (rxn_id, direction)

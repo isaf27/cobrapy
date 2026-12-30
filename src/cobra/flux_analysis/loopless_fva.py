@@ -24,10 +24,9 @@ def _matches_metabolite_stoichiometry(
     constraint: "optlang.interface.Constraint",
     coefficients: Dict["optlang.interface.Variable", float],
 ) -> bool:
-    """Check whether a constraint is the unmodified mass balance of a metabolite.
+    """Check that the coefficients match the mass balance for this metabolite.
 
-    The name is not sufficient: users may have modified a metabolite
-    constraint through the solver interface.
+    A user can change the coefficients without changing the constraint name.
     """
     if constraint.name not in model.metabolites:
         return False
@@ -47,10 +46,10 @@ def fva_requires_loopless_for_all_directions(
 ) -> bool:
     """Decide whether FVA must use loopless constraints for every direction.
 
-    Removing a cycle decreases the flux variables in its directions. This
-    preserves the mass balances and leaves fluxes in non-cyclic directions
-    unchanged. Check whether a variable bound, a variable type or another
-    constraint could prevent this reduction.
+    Removing a cycle reduces the flux in each direction of the cycle.
+    This preserves mass balance and leaves fluxes outside the cycle
+    unchanged. However, a lower bound or another constraint can prevent
+    this reduction.
 
     Parameters
     ----------
@@ -65,8 +64,9 @@ def fva_requires_loopless_for_all_directions(
     Returns
     -------
     bool
-        False if cycles can safely be removed after optimizing a non-cyclic
-        direction. True if this cannot be guaranteed.
+        True if removing a cycle could violate a constraint. Otherwise,
+        FVA only needs loopless constraints for directions that can form
+        cycles.
     """
     cyclic_variables = set()
     for reaction_id, directions in zip(cyclic_reactions, cyclic_directions):
@@ -117,12 +117,12 @@ def copy_with_loopless_constraints(
 def get_loopless_bound(
     model: "Model", reaction_id: str, all_fluxes: bool
 ) -> Tuple[float, Optional["Series"]]:
-    """Recover a bound if the computed flux contradicts its binary indicator.
+    """Recheck a flux bound if its sign disagrees with the binary indicator.
 
-    A solver can accept a nearly integral indicator and a spurious flux as
-    large as the integrality tolerance times the reaction bound. Resolve the
-    two signs separately in this case. For a maximum, a feasible forward
-    solution always dominates a reverse one, and conversely for a minimum.
+    The solver can accept an indicator close to zero or one. This can
+    allow flux in the wrong direction. Fix the indicator to the forward
+    direction for a maximum or the reverse direction for a minimum.
+    Try the other direction only if the first one is infeasible.
     """
     value = model.objective.value
     indicator = model.variables[f"indicator_{reaction_id}"]
@@ -146,7 +146,7 @@ def get_loopless_bound(
 def _set_mip_gap(model: "Model", mip_gap: float) -> None:
     """Set the MIP gap until the model context exits.
 
-    Only CPLEX and Gurobi are supported, other solvers keep their gap.
+    This only affects CPLEX and Gurobi.
     """
     solver = sutil.interface_to_str(model.problem)
     problem = model.solver.problem
@@ -165,12 +165,12 @@ def _set_mip_gap(model: "Model", mip_gap: float) -> None:
 
 
 class ClippedFluxScreening:
-    """Find loopless flux distributions in which many targets carry flux.
+    """Find several directions that reach the flux threshold in one solution.
 
-    A target is a reaction with a direction, "minimum" or "maximum". The model,
-    which has to be in a context, gets directional loopless constraints and an
-    objective that counts the targets with a flux of at least `flux_threshold`.
-    Targets found by one solution are not searched for again.
+    Each target is a reaction ID paired with "minimum" or "maximum".
+    The objective counts targets that reach `flux_threshold` without a
+    cycle. Each solve must find at least one new target. Use a model
+    context to remove the temporary constraints and restore the objective.
     """
 
     def __init__(
@@ -211,9 +211,10 @@ class ClippedFluxScreening:
         self._any_remaining.set_linear_coefficients(coefficients)
 
     def next_candidates(self) -> List[Tuple[str, str]]:
-        """Solve the problem and return the targets that carry flux.
+        """Return new targets that reach the threshold in this solution.
 
-        The list is empty once none of the remaining targets can carry flux.
+        Return an empty list when no remaining target can reach the
+        threshold under the screening constraints.
         """
         if not self._remaining:
             return []
@@ -240,9 +241,9 @@ class ClippedFluxScreening:
         return candidates
 
     def close_inactive_directions(self, model: "Model") -> None:
-        """Close the directions without flux in the last solution.
+        """Block the directions that were inactive in the last solution.
 
-        The given model then has no loops, even without loopless constraints.
+        The remaining directions cannot form a cycle.
         """
         for reaction_id, direction in self._inactive:
             reaction = model.reactions.get_by_id(reaction_id)

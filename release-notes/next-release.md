@@ -2,25 +2,28 @@
 
 ## New features
 
-- `add_loopless` and `flux_variability_analysis` now support a formulation based on metabolite potentials. Use `method="potentials"` and `loopless="potentials"`, respectively.
-- Passing `flux_threshold` to `add_loopless` introduces a binary indicator for each direction of a constrained reaction. The minimum flux in that direction is `flux_threshold` times the indicator.
-- `flux_variability_analysis` accepts `(reaction, direction)` pairs to compute individual bounds and `fraction_of_optimum=None` to leave the objective unconstrained. The new `abs_flux_clip` argument clips the reported bounds and can speed up loopless FVA.
-- `find_blocked_reactions` accepts `loopless="fastSNP"` or `loopless="potentials"` to exclude fluxes that require internal cycles. It now reports blocked directions separately in `forward_blocked` and `reverse_blocked`. The result still behaves as a list of fully blocked reaction IDs. The `abs_flux_clip` argument controls clipping in the internal FVA calculation (default 0.1).
-- `cobra.manipulation.clip_reaction_bounds` clips the lower and upper bounds of every reaction in a `Model` in place.
+- You can now use metabolite potentials to exclude internal cycles. Set `method="potentials"` in `add_loopless` or `loopless="potentials"` in `flux_variability_analysis`.
+- In `add_loopless`, use `flux_threshold` to set the minimum absolute flux for active reactions. Each constrained reaction then has a separate binary indicator for each direction.
+- Flux variability analysis (FVA) can now compute just one bound for a reaction. Pass `(reaction, "minimum")` or `(reaction, "maximum")` in `reaction_list`.
+- Set `fraction_of_optimum=None` to run FVA without a bound on the original objective.
+- `abs_flux_clip` can speed up FVA when you do not need exact flux bounds beyond a limit. For example, `abs_flux_clip=0.1` clips the reported bounds to `[-0.1, 0.1]`. `find_blocked_reactions` uses this setting by default.
+- To exclude internal cycles when you search for blocked reactions, pass `loopless="fastSNP"` or `loopless="potentials"` to `find_blocked_reactions`.
+- `find_blocked_reactions` now reports blocked directions separately in `forward_blocked` and `reverse_blocked`. The result still lists the IDs of reactions blocked in both directions.
+- `cobra.manipulation.clip_reaction_bounds(model, max_bound)` limits all reaction bounds to `[-max_bound, max_bound]`. It changes the model in place.
 
 ## Fixes
 
-- Loopless FVA accounts for constraints that couple reactions outside a cycle to fluxes within it.
-- `find_blocked_reactions` no longer imposes a zero bound on the model objective. It preserves the requested order of reaction IDs.
-- The default search bound in `find_cyclic_reactions` is now 1e3 instead of 1e4 to improve numerical stability.
+- Loopless FVA now checks whether removing a cycle could violate other constraints. This fixes incorrect flux bounds for reactions outside the cycle.
+- `find_blocked_reactions` no longer sets a bound of zero on the model objective. It now returns reaction IDs in the order you requested.
+- To improve numerical stability, `find_cyclic_reactions` now uses a default search bound of 1,000 instead of 10,000.
 
 ## Other
 
-- `find_blocked_reactions` now lives in `cobra.flux_analysis.blocked`. Both previous import paths and the positional arguments of both analysis functions remain supported.
+- You can now import `find_blocked_reactions` from `cobra.flux_analysis.blocked`. Both previous import paths still work. `find_blocked_reactions` and `flux_variability_analysis` keep the same order for existing positional arguments.
 
 ## Deprecated features
 
 ## Backwards incompatible changes
 
-- With `loopless="fastSNP"`, `flux_variability_analysis` now uses loopless constraints to compute the reference optimum and the minimum total flux for `pfba_factor`. This can change the bounds and increase run time.
-- FVA and blocked reaction analysis now raise an `OptimizationError` if a requested bound cannot be determined, including `Infeasible` when the constraints admit no solution.
+- With `loopless="fastSNP"`, FVA now uses loopless constraints to compute the optimum for `fraction_of_optimum` and the minimum total flux for `pfba_factor`. This can change the reported bounds and increase run time.
+- FVA and `find_blocked_reactions` now raise `OptimizationError` if the solver cannot compute a requested bound. If no flux distribution satisfies the constraints, they raise `Infeasible`, a subclass of `OptimizationError`.

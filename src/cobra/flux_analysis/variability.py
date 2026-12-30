@@ -84,7 +84,7 @@ class _FVAWorker:
         if model.solver.is_integer:
             self._add_clip_target(sense, abs_flux_clip)
         elif not all_fluxes:
-            # Early termination need not yield an optimal distribution.
+            # Stopping early can leave the flux distribution suboptimal.
             self.stop_at_clip = _set_cplex_objective_limit(model, sense, abs_flux_clip)
 
     def _add_clip_target(self, sense: str, clip: float) -> None:
@@ -120,7 +120,7 @@ class _FVAWorker:
         )
 
     def optimize(self, reaction_id: str) -> Tuple[str, float, Optional[pd.Series]]:
-        """Compute a bound and optionally return the distribution attaining it."""
+        """Compute a flux bound and optionally return the flux distribution."""
         model = self.model
         reaction = model.reactions.get_by_id(reaction_id)
         self._set_flux_coefficient(reaction, 1)
@@ -174,7 +174,7 @@ def _parse_reaction_requests(
         List[Union["Reaction", str, Tuple[Union["Reaction", str], str]]]
     ],
 ) -> Tuple[List[str], Dict[str, List[str]]]:
-    """Return the requested reaction IDs and the reactions requested per bound."""
+    """Group reaction IDs by requested bound and preserve input order."""
     if reaction_list is None:
         reaction_ids = [r.id for r in model.reactions]
         return reaction_ids, {"minimum": reaction_ids, "maximum": reaction_ids}
@@ -212,7 +212,7 @@ def _split_cyclic_requests(
     cyclic_reactions: List[str],
     cyclic_directions: List[Tuple[bool, bool]],
 ) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
-    """Split the requested bounds into those of non-cyclic and cyclic directions."""
+    """Separate directions that can form cycles from those that cannot."""
     cyclic = {
         "minimum": {
             rxn_id
@@ -255,9 +255,8 @@ def _add_objective_bounds(
 ) -> None:
     """Use the same objective and total flux bounds for all FVA subproblems.
 
-    Compute both optima on the reference model, which includes loopless
-    constraints when requested. Minimize total flux after imposing the
-    objective bound, or with no objective bound if the fraction is None.
+    Compute both optima on the reference model. If the caller specifies
+    a fraction, apply the objective bound before minimizing total flux.
     """
     models = [model] if model is reference_model else [model, reference_model]
     if fraction_of_optimum is not None:
@@ -364,9 +363,9 @@ def _find_clipped_loopless_bounds(
 ) -> Dict[str, Dict[str, Optional[pd.Series]]]:
     """Find requested bounds that reach `abs_flux_clip` without a loop.
 
-    Each reaction found is mapped to a loopless flux distribution in which it
-    reaches the clip if `all_fluxes` is set and to None otherwise. Bounds can
-    be missed, so the remaining ones still have to be optimized.
+    For each direction, map each confirmed reaction ID to its flux
+    distribution if `all_fluxes` is True, or to None otherwise.
+    The caller must optimize each bound that screening did not confirm.
     """
     targets = [
         (reaction_id, direction)
@@ -380,9 +379,8 @@ def _find_clipped_loopless_bounds(
 
     result = {"minimum": {}, "maximum": {}}
     with model:
-        # The screening only proposes candidates. They are confirmed by linear
-        # programs on a copy without loopless constraints, in which the
-        # directions without flux in the screening solution are closed.
+        # Check each candidate on a copy without loopless constraints.
+        # Blocking the inactive directions keeps the solution loopless.
         validation_model = model.copy()
         try:
             screening = ClippedFluxScreening(
@@ -426,91 +424,79 @@ def flux_variability_analysis(
     all_fluxes: bool = False,
     abs_flux_clip: Optional[float] = None,
 ) -> Union[pd.DataFrame, Tuple[pd.DataFrame, Dict[str, pd.DataFrame]]]:
-    """Determine the minimum and maximum flux value for each reaction.
+    """Compute the minimum and maximum flux through each requested reaction.
 
     Parameters
     ----------
     model : cobra.Model
-        The model for which to run the analysis. It will *not* be modified.
+        The model to analyze. FVA leaves the model unchanged.
     reaction_list : list of cobra.Reaction, str or tuple, optional
-        The reactions for which to obtain min/max fluxes. A tuple of a
-        reaction and "minimum" or "maximum" ("min" or "max" for short)
-        requests only that bound. If None will use all reactions in the
-        model (default None).
+        List each reaction or its ID to request both bounds. To request
+        one bound, use a pair such as ``(reaction, "minimum")`` or
+        ``(reaction_id, "maximum")``. You can also use "min" and "max".
+        By default, FVA computes both bounds for all reactions.
     loopless : str, "potentials", "fastSNP" or "cycleFreeFlux", optional
-        Method for excluding cycles (default None). "cycleFreeFlux" is
-        a heuristic. See the notes for details. Boolean values are deprecated.
+        Method to exclude internal cycles (default None). See Notes for
+        the differences between methods. Boolean values are deprecated.
     fraction_of_optimum : float, optional
-        Multiply the optimum by this fraction to obtain a lower bound for
-        maximization or an upper bound for minimization (default 1.0).
-        Use None to leave the original objective unconstrained. A fraction
-        of zero still imposes a bound of zero.
+        FVA multiplies the optimal objective value by this fraction
+        (default 1.0). The result sets a lower bound for maximization
+        or an upper bound for minimization. Use None to skip this bound.
+        A fraction of zero still sets a bound of zero.
     pfba_factor : float, optional
-        Add an additional constraint to the model that requires the total sum
-        of absolute fluxes must not be larger than this value times the
-        smallest possible sum of absolute fluxes, i.e., by setting the value
-        to 1.1 the total sum of absolute fluxes must not be more than
-        10% larger than the pFBA solution. Since the pFBA solution is the
-        one that optimally minimizes the total flux sum, the `pfba_factor`
-        should, if set, be larger than one. Setting this value may lead to
-        more realistic predictions of the effective flux bounds
-        (default None).
+        Limit the sum of absolute fluxes to this factor times the minimum
+        sum allowed by the other constraints. For example, a factor of 1.1
+        allows up to 10% more total flux than the minimum. Use a factor
+        of at least 1. By default, FVA sets no limit on total flux.
     processes : int, optional
-        The number of parallel processes to run. If not explicitly passed,
-        will be set from the global configuration singleton (default None).
+        Number of parallel processes. Defaults to the global configuration.
     all_fluxes : bool, optional
         Return a flux distribution for each requested bound (default False).
         With "fastSNP" or "potentials", every distribution must satisfy the
-        loopless constraints, which can increase run time. The distributions
-        themselves are never clipped. With `abs_flux_clip`, the flux of the
-        optimized reaction may exceed the reported magnitude.
+        loopless constraints. This can increase run time.
     abs_flux_clip : float, optional
-        Clip the reported bounds to the interval from ``-abs_flux_clip`` to
-        ``abs_flux_clip`` without changing the model bounds. A finite value
-        greater than `model.tolerance` allows the search to stop once a
-        reaction reaches that magnitude (default None).
+        Limit the reported bounds to ``[-abs_flux_clip, abs_flux_clip]``.
+        For example, if the maximum is 5 and the limit is 0.1, FVA reports
+        0.1. This can save time because FVA can stop once it finds a flux
+        that reaches the limit in the requested direction.
+
+        Clipping leaves the model bounds unchanged. With `all_fluxes=True`,
+        the returned fluxes can exceed the limit. Use a finite value
+        greater than `model.tolerance`. By default, FVA reports the full
+        bounds.
 
     Returns
     -------
     pandas.DataFrame or tuple of (pandas.DataFrame, dict of {str: pandas.DataFrame})
-        A data frame with reaction identifiers as the index and two columns:
-        - maximum: indicating the highest possible flux
-        - minimum: indicating the lowest possible flux
-        Directional reaction requests leave unrequested bounds as ``NaN``.
-        If `all_fluxes` is True, a tuple whose second element is a dict
-        with keys "maximum" and "minimum", each containing a DataFrame with
-        the optimized reactions as rows/index and the obtained flux
-        distributions for all reactions as columns. Unrequested directions
-        have no corresponding row in these DataFrames.
+        The data frame has one row per reaction ID and two columns,
+        "minimum" and "maximum". If you request only one bound, the other
+        column contains ``NaN`` for that reaction.
+
+        With `all_fluxes=True`, FVA also returns a dictionary with keys
+        "minimum" and "maximum". Each key maps to a data frame with one
+        row per reaction you requested in that direction. Each row gives
+        the fluxes of all reactions in one solution.
 
     Raises
     ------
     cobra.exceptions.OptimizationError
-        If an optimization fails, for example because the loopless
-        constraints make the model infeasible.
+        If the solver cannot compute a requested bound. For example,
+        loopless constraints can make the model infeasible.
 
     Notes
     -----
-    This implements the fast version as described in [1]_. Please note that
-    the flux distribution containing all minimal/maximal fluxes does not have
-    to be a feasible solution for the model. Fluxes are minimized/maximized
-    individually and a single minimal flux might require all others to be
-    sub-optimal.
+    FVA [1]_ optimizes each flux separately. Different reactions can reach
+    their maximum fluxes in different solutions. The same holds for minima.
 
-    Loopless analysis can substantially increase computation time.
+    Loopless FVA can take more time. The "fastSNP" method uses a sparse
+    nullspace basis [2]_. The "potentials" method uses metabolite
+    potentials. See :func:`add_loopless` for details.
 
-    If `loopless` is set to "potentials" or "fastSNP", the optimal loopless
-    flux bounds will be found by adding loopless constraints to the model.
-    The "fastSNP" method uses the efficient Fast-SNP algorithm (see [2]_),
-    while "potentials" uses metabolite potential variables. See
-    :func:`add_loopless` for details of these loopless constraint
-    formulations.
+    Both methods apply loopless constraints when they compute the optimum
+    for `fraction_of_optimum` and the minimum total flux for `pfba_factor`.
 
-    With these two methods, the optimum for `fraction_of_optimum` and the
-    minimal total flux for `pfba_factor` are loopless as well.
-
-    If `loopless` is set to "cycleFreeFlux", the loops removal algorithm will be
-    used (see [3]_). Note: this algorithm does not guarantee to find optimal bounds.
+    The "cycleFreeFlux" method [3]_ removes cycles after optimization.
+    This heuristic can miss the optimal bounds.
 
     References
     ----------
@@ -596,10 +582,9 @@ def flux_variability_analysis(
             and abs_flux_clip is not None
             and any(cyclic_requests.values())
         ):
-            # Bounds that reach the clip are cheaper to find by screening
-            # than by one MILP each. Screening adds its own, directional
-            # loopless constraints to the base model, which has the same
-            # objective bounds as the loopless model.
+            # Screening can find several bounds in one MILP. It adds its
+            # own directional indicators to the base model. Both models
+            # already have the same objective and total flux bounds.
             clipped = _find_clipped_loopless_bounds(
                 model=model,
                 requested=cyclic_requests,

@@ -34,10 +34,10 @@ def add_nullspace_energies(
 ) -> List[Dict["Variable", float]]:
     """Add an energy variable G_i per reaction with N_int @ G = 0.
 
-    The rows of `n_int` are the basis vectors of the nullspace and its columns
-    correspond to `reactions`.
+    Each row of `n_int` is a nullspace basis vector. Each column corresponds
+    to a reaction in `reactions`.
 
-    Returns the energy of each reaction as coefficients of a linear expression.
+    Return the coefficients of the energy expression for each reaction.
     """
     prob = model.problem
     energies = [prob.Variable(f"delta_g_{rxn.id}") for rxn in reactions]
@@ -62,8 +62,8 @@ def add_potential_energies(
 ) -> List[Dict["Variable", float]]:
     """Express reaction energies as G = S_int.T @ potentials.
 
-    Use the stoichiometry of each reaction directly so there is no need to
-    construct a dense stoichiometric matrix for the potential formulation.
+    Read the coefficients from each reaction to avoid building a dense
+    stoichiometric matrix.
     """
     potentials = {}
     energies = []
@@ -87,7 +87,7 @@ def add_indicators(
     reactions: List["Reaction"],
     energies: List[Dict["Variable", float]],
 ) -> None:
-    """Add one indicator per reaction that couples its direction to its energy."""
+    """Use one indicator per reaction to set the signs of flux and energy."""
     prob = model.problem
     to_add = []
     energy_ranges = []
@@ -121,7 +121,7 @@ def add_directional_indicators(
     energies: List[Dict["Variable", float]],
     flux_threshold: float,
 ) -> None:
-    """Add one indicator per reaction direction, coupled to the energy.
+    """Add a separate indicator for each flux direction.
 
     An active indicator requires a flux of at least `flux_threshold` in its
     direction. At most one indicator per reaction can be active.

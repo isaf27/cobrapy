@@ -90,7 +90,7 @@ def test_flux_variability(
 
 
 def test_flux_variability_directional_reactions(model: Model) -> None:
-    """Test FVA with directional reactions."""
+    """Request one bound for some reactions and both bounds for others."""
     full = flux_variability_analysis(
         model,
         reaction_list=["FRD7", "SUCDi", "FUM"],
@@ -115,13 +115,13 @@ def test_flux_variability_directional_reactions(model: Model) -> None:
 
 
 def test_flux_variability_invalid_direction(model: Model) -> None:
-    """Test FVA with an unknown direction of a reaction."""
+    """Reject unknown flux directions."""
     with pytest.raises(ValueError, match="'min', 'max'"):
         flux_variability_analysis(model, reaction_list=[("FUM", "up")])
 
 
 def test_flux_variability_abs_flux_clip_within_tolerance(model: Model) -> None:
-    """Test FVA with a clip that is not above the tolerance."""
+    """Reject a flux limit equal to the model tolerance."""
     with pytest.raises(ValueError, match="abs_flux_clip"):
         flux_variability_analysis(model, abs_flux_clip=model.tolerance)
 
@@ -187,7 +187,7 @@ def test_flux_variability_preserves_cplex_limits(
 
 
 def test_flux_variability_abs_flux_clip_iteration_limit(model: Model) -> None:
-    """Clipped FVA does not take another abort of CPLEX for reaching the clip."""
+    """Raise an error if CPLEX stops at the iteration limit."""
     pytest.importorskip("cplex")
     model.solver = "cplex"
     limits = model.solver.problem.parameters.simplex.limits
@@ -307,10 +307,10 @@ def test_flux_variability_loopless_abs_flux_clip(
 def test_flux_variability_loopless_additional_constraint(
     ll_test_model: Model, loopless: str
 ) -> None:
-    """A constraint that depends on a loop also limits reactions outside of it."""
+    """A reaction outside a cycle can still require the cycle to carry flux."""
     model = ll_test_model
-    # Without loopless constraints, half of the flux through v1 and v2 can
-    # leave through DM_C while the other half returns through v3.
+    # DM_C cannot carry more flux than v3. Removing the cycle forces
+    # v3 to zero, so the maximum flux through DM_C must also be zero.
     demand_requires_loop = model.problem.Constraint(
         model.reactions.DM_C.flux_expression - model.reactions.v3.flux_expression,
         ub=0,
@@ -519,7 +519,7 @@ def test_fva_all_fluxes_clipped_loopless(
 def test_fva_all_fluxes_clipped_loopless_respects_bounds(
     ll_test_model: Model, loopless: str
 ) -> None:
-    """Distributions of clipped reactions keep the forced flux of a cyclic reaction."""
+    """Clipping the bound for parallel must preserve the minimum flux in v1."""
     model = ll_test_model
     model.reactions.v1.lower_bound = 1.0
     parallel = Reaction("parallel")
@@ -554,7 +554,7 @@ def test_fva_all_fluxes_empty_direction(model: Model, reaction_list: list) -> No
 def test_pfba_without_objective_bound(
     ll_test_model: Model, loopless: Optional[str]
 ) -> None:
-    """An omitted objective bound allows a negative maximum also with pFBA."""
+    """With no objective bound, pFBA must allow a negative maximum."""
     model = ll_test_model
     model.reactions.EX_A.lower_bound = 1
     model.reactions.v2 *= -1
@@ -651,7 +651,7 @@ def test_fva_duplicate_requests(model: Model) -> None:
 @pytest.mark.parametrize("method", ["fastSNP", "potentials"])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_loopless_small_flux(ll_test_model: Model, method: str, reverse: bool) -> None:
-    """Distinguish a small attainable flux from a direction blocked by a cycle."""
+    """Keep small feasible fluxes and exclude fluxes that require a cycle."""
     model = ll_test_model
     model.reactions.EX_A.upper_bound = 1e-5
     if reverse:

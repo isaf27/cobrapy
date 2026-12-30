@@ -98,17 +98,17 @@ def escape_ID(model: "Model") -> None:
 def clip_reaction_bounds(model: "Model", max_bound: float) -> None:
     """Clip each reaction bound in the model to [-max_bound, max_bound].
 
-    This modifies the model in place. If both bounds lie above the interval,
-    the flux is fixed to `max_bound`. If both are below it, the flux is fixed
-    to `-max_bound`. Use a model context to make the change temporary.
+    This function changes the model in place. If both bounds exceed
+    `max_bound`, it fixes the flux at `max_bound`. If both fall below
+    `-max_bound`, it fixes the flux at `-max_bound`. Use a model context
+    to make the change temporary.
 
     Parameters
     ----------
-    model: cobra.Model
-        The model to operate on.
-    max_bound: float
-        The maximum absolute lower or upper bound.
-
+    model : cobra.Model
+        The model to modify.
+    max_bound : float
+        Maximum absolute value of each bound. Must be finite and nonnegative.
     """
     if not isfinite(max_bound) or max_bound < 0:
         raise ValueError("max_bound must be finite and non-negative.")

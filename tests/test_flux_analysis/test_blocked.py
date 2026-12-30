@@ -1,4 +1,4 @@
-"""Test functionalities for blocked reaction analysis."""
+"""Test how the search identifies blocked reactions and directions."""
 
 from typing import List
 
@@ -10,7 +10,7 @@ from cobra.flux_analysis import find_blocked_reactions
 
 
 def test_find_blocked_reactions_solver_none(model: Model) -> None:
-    """Test find_blocked_reactions() [no specific solver]."""
+    """Find blocked reactions with the default solver."""
     result = find_blocked_reactions(model, model.reactions[40:46])
     assert result == ["FRUpts2"]
 
@@ -29,7 +29,7 @@ def test_find_blocked_reactions(model: Model, all_solvers: List[str]) -> None:
 
 
 def test_find_blocked_reactions_order(model: Model) -> None:
-    """Test find_blocked_reactions() returns the reactions in the given order."""
+    """Keep the requested order in all three lists."""
     reaction_ids = [reaction.id for reaction in model.reactions][::-1]
     result = find_blocked_reactions(model, reaction_ids)
     for blocked in (result, result.forward_blocked, result.reverse_blocked):
@@ -37,14 +37,14 @@ def test_find_blocked_reactions_order(model: Model) -> None:
 
 
 def test_find_blocked_reactions_without_clip(model: Model) -> None:
-    """Test find_blocked_reactions() without clipping the fluxes."""
+    """Clipping the reported bounds preserves the blocked directions."""
     result = find_blocked_reactions(model, abs_flux_clip=None)
     assert result == find_blocked_reactions(model)
     assert result.forward_blocked == find_blocked_reactions(model).forward_blocked
 
 
 def test_find_blocked_reactions_clip_below_cutoff(model: Model) -> None:
-    """Test find_blocked_reactions() with a clip smaller than the cutoff."""
+    """Reject a flux limit below the cutoff."""
     with pytest.raises(ValueError, match="abs_flux_clip"):
         find_blocked_reactions(model, zero_cutoff=1e-3, abs_flux_clip=1e-4)
 
