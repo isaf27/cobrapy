@@ -21,6 +21,7 @@ from .loopless_fva import (
     ClippedFluxScreening,
     copy_with_loopless_constraints,
     fva_requires_loopless_for_all_directions,
+    get_loopless_bound,
 )
 
 
@@ -65,9 +66,11 @@ class _FVAWorker:
         cycle_free_flux: bool,
         abs_flux_clip: Optional[float],
         all_fluxes: bool,
+        loopless_reactions: Set[str],
     ) -> None:
         self.model = model
         self.cycle_free_flux = cycle_free_flux
+        self.loopless_reactions = loopless_reactions
         self.clip = abs_flux_clip
         self.all_fluxes = all_fluxes
         self.clip_constraint = None
@@ -141,6 +144,8 @@ class _FVAWorker:
                     value = fluxes[reaction_id]
                 else:
                     value = loopless_fva_iter(model, reaction)
+            elif reaction_id in self.loopless_reactions:
+                value, fluxes = get_loopless_bound(model, reaction_id, self.all_fluxes)
             else:
                 value = model.objective.value
                 if self.all_fluxes:
@@ -296,16 +301,22 @@ def _optimize_reactions(
     abs_flux_clip: Optional[float],
     processes: int,
     all_fluxes: bool,
+    loopless_reactions: Optional[Set[str]] = None,
 ) -> List[Tuple[str, float, Optional[pd.Series]]]:
     """Minimize or maximize the flux of each reaction, in parallel if requested."""
     if not reaction_ids:
         return []
-    initargs = (model, sense, cycle_free_flux, abs_flux_clip, all_fluxes)
+    initargs = (
+        model,
+        sense,
+        cycle_free_flux,
+        abs_flux_clip,
+        all_fluxes,
+        loopless_reactions or set(),
+    )
     processes = min(processes, len(reaction_ids))
     if processes > 1:
-        # We create and destroy a new pool here in order to set the
-        # objective direction for all reactions. This creates a
-        # slight overhead but seems the most clean.
+        # Each pool uses one objective direction for the entire batch.
         chunk_size = len(reaction_ids) // processes
         with ProcessPool(
             processes, initializer=_init_worker, initargs=initargs
@@ -633,12 +644,18 @@ def flux_variability_analysis(
             cycle_free_flux = loopless == "cycleFreeFlux" and (
                 is_loopless or all_fluxes
             )
+            loopless_reactions = (
+                set(cyclic_reactions)
+                if is_loopless and use_loopless_constraints
+                else None
+            )
             for direction in ("minimum", "maximum"):
                 for rxn_id, value, fluxes in _optimize_reactions(
                     loopless_model if is_loopless else model,
                     requests[direction],
                     sense=direction[:3],
                     cycle_free_flux=cycle_free_flux,
+                    loopless_reactions=loopless_reactions,
                     abs_flux_clip=abs_flux_clip,
                     processes=processes,
                     all_fluxes=all_fluxes,

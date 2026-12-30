@@ -1,17 +1,21 @@
 """Helper functions and classes for loopless flux variability analysis."""
 
 from functools import partial
-from typing import TYPE_CHECKING, Dict, List, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import optlang
 from optlang.symbolics import Zero
 
+from ..core import get_solution
+from ..exceptions import Infeasible
 from ..util import get_context
 from ..util import solver as sutil
 from .loopless import add_loopless
 
 
 if TYPE_CHECKING:
+    from pandas import Series
+
     from cobra import Model
 
 
@@ -108,6 +112,35 @@ def copy_with_loopless_constraints(
     loopless_model = model.copy()
     add_loopless(loopless_model, method=method, reactions=cyclic_reactions)
     return loopless_model
+
+
+def get_loopless_bound(
+    model: "Model", reaction_id: str, all_fluxes: bool
+) -> Tuple[float, Optional["Series"]]:
+    """Recover a bound if the computed flux contradicts its binary indicator.
+
+    A solver can accept a nearly integral indicator and a spurious flux as
+    large as the integrality tolerance times the reaction bound. Resolve the
+    two signs separately in this case. For a maximum, a feasible forward
+    solution always dominates a reverse one, and conversely for a minimum.
+    """
+    value = model.objective.value
+    indicator = model.variables[f"indicator_{reaction_id}"]
+    if abs(value) < model.tolerance or (value > 0) == (indicator.primal > 0.5):
+        return value, get_solution(model).fluxes if all_fluxes else None
+
+    bounds = indicator.lb, indicator.ub
+    preferred = int(model.objective_direction == "max")
+    try:
+        indicator.set_bounds(preferred, preferred)
+        try:
+            value = model.slim_optimize(error_value=None)
+        except Infeasible:
+            indicator.set_bounds(1 - preferred, 1 - preferred)
+            value = model.slim_optimize(error_value=None)
+        return value, get_solution(model).fluxes if all_fluxes else None
+    finally:
+        indicator.set_bounds(*bounds)
 
 
 def _set_mip_gap(model: "Model", mip_gap: float) -> None:

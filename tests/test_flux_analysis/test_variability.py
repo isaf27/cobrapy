@@ -646,3 +646,30 @@ def test_fva_duplicate_requests(model: Model) -> None:
     )
     assert list(result.index) == ["FUM", "FRD7"]
     assert result.notna().all().all()
+
+
+@pytest.mark.parametrize("method", ["fastSNP", "potentials"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_loopless_small_flux(ll_test_model: Model, method: str, reverse: bool) -> None:
+    """Distinguish a small attainable flux from a direction blocked by a cycle."""
+    model = ll_test_model
+    model.reactions.EX_A.upper_bound = 1e-5
+    if reverse:
+        model.reactions.v1 *= -1
+        model.reactions.v3 *= -1
+    direction = "minimum" if reverse else "maximum"
+    bounds, fluxes = flux_variability_analysis(
+        model,
+        ["v1", "v3"],
+        loopless=method,
+        fraction_of_optimum=None,
+        processes=1,
+        abs_flux_clip=0.1,
+        all_fluxes=True,
+    )
+    expected = -1e-5 if reverse else 1e-5
+    assert bounds.at["v1", direction] == pytest.approx(expected, abs=model.tolerance)
+    assert bounds.at["v3", direction] == pytest.approx(0, abs=model.tolerance)
+    assert fluxes[direction].at["v1", "v1"] == pytest.approx(
+        expected, abs=model.tolerance
+    )
