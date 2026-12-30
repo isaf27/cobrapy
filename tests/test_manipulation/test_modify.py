@@ -1,5 +1,7 @@
 """Test functionalities of model component modifcations."""
 
+import pytest
+
 from cobra.core import Model
 from cobra.manipulation import clip_reaction_bounds, escape_ID, rename_genes
 
@@ -130,3 +132,12 @@ def test_rename_genes_with_context(model: Model) -> None:
         model.reactions.get_by_id(i) for i in ("TKT1", "TKT2")
     }
     assert model.genes.b3919.reactions == {model.reactions.get_by_id("TPI")}
+
+
+@pytest.mark.parametrize("bound", [-1, float("inf"), float("nan")])
+def test_invalid_clip_reaction_bounds(model: Model, bound: float) -> None:
+    """Validate the clipping interval before changing reaction bounds."""
+    original = model.reactions.list_attr("bounds")
+    with pytest.raises(ValueError, match="max_bound"):
+        clip_reaction_bounds(model, bound)
+    assert model.reactions.list_attr("bounds") == original

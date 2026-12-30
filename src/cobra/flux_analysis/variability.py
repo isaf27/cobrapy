@@ -13,6 +13,7 @@ from ..core import Configuration, get_solution
 from ..exceptions import OptimizationError
 from ..util import ProcessPool, get_context
 from ..util import solver as sutil
+from .blocked import find_blocked_reactions  # noqa: F401
 from .deletion import single_gene_deletion, single_reaction_deletion
 from .find_cyclic_reactions import find_cyclic_reactions
 from .loopless import loopless_fva_iter
@@ -179,8 +180,11 @@ def _parse_reaction_requests(
     for entry in reaction_list:
         directions = ("minimum", "maximum")
         if isinstance(entry, tuple):
+            if len(entry) != 2 or not isinstance(entry[1], str):
+                raise ValueError("Expected a (reaction, direction) pair.")
             entry, direction = entry
-            direction = aliases.get(direction.lower(), direction.lower())
+            direction = direction.lower()
+            direction = aliases.get(direction, direction)
             if direction not in requested:
                 raise ValueError(
                     "Directional reaction requests must use 'min', 'max', "
@@ -407,9 +411,9 @@ def flux_variability_analysis(
     loopless: Union[Optional[str], bool] = None,
     fraction_of_optimum: Optional[float] = 1.0,
     pfba_factor: Optional[float] = None,
-    abs_flux_clip: Optional[float] = None,
     processes: Optional[int] = None,
     all_fluxes: bool = False,
+    abs_flux_clip: Optional[float] = None,
 ) -> Union[pd.DataFrame, Tuple[pd.DataFrame, Dict[str, pd.DataFrame]]]:
     """Determine the minimum and maximum flux value for each reaction.
 
@@ -423,16 +427,13 @@ def flux_variability_analysis(
         requests only that bound. If None will use all reactions in the
         model (default None).
     loopless : str, "potentials", "fastSNP" or "cycleFreeFlux", optional
-        If this value is set, only loopless solutions will be returned.
-        Boolean values are deprecated. The value selects the algorithm used
-        to constrain the model to loopless solutions.
-        Please also refer to the notes (default None).
+        Method for excluding cycles (default None). "cycleFreeFlux" is
+        a heuristic. See the notes for details. Boolean values are deprecated.
     fraction_of_optimum : float, optional
-        Must be <= 1.0. Requires that the objective value is at least the
-        fraction times maximum objective value. A value of 0.85 for instance
-        means that the objective has to be at least 85% of its maximum.
-        If set to ``None``, the original objective is not constrained
-        (default 1.0).
+        Multiply the optimum by this fraction to obtain a lower bound for
+        maximization or an upper bound for minimization (default 1.0).
+        Use None to leave the original objective unconstrained. A fraction
+        of zero still imposes a bound of zero.
     pfba_factor : float, optional
         Add an additional constraint to the model that requires the total sum
         of absolute fluxes must not be larger than this value times the
@@ -443,26 +444,20 @@ def flux_variability_analysis(
         should, if set, be larger than one. Setting this value may lead to
         more realistic predictions of the effective flux bounds
         (default None).
-    abs_flux_clip : float, optional
-        Clip the reported fluxes to the interval from ``-abs_flux_clip`` to
-        ``abs_flux_clip``. When it only matters whether a flux can reach this
-        value, for instance to find blocked reactions, this saves time with
-        "fastSNP" and "potentials" and, if the solver is CPLEX, also without
-        loopless constraints (default None).
     processes : int, optional
         The number of parallel processes to run. If not explicitly passed,
         will be set from the global configuration singleton (default None).
     all_fluxes : bool, optional
-        Whether to also return the flux distribution found at each optimum
-        (default False). FVA solves one optimization per reaction per direction
-        and discards every solution but the objective value; setting this keeps
-        them, which saves recomputing an FVA-sized batch of solves when the
-        distributions themselves are wanted -- for example as a starting pool
-        for sampling. With `loopless="fastSNP"` or `loopless="potentials"`, the
-        loopless constraints are then used for all reactions so that every
-        returned distribution is loopless, which can be slower. The
-        distributions are not clipped: with `abs_flux_clip`, the flux of the
-        optimized reaction can exceed the reported bound.
+        Return a flux distribution for each requested bound (default False).
+        With "fastSNP" or "potentials", every distribution must satisfy the
+        loopless constraints, which can increase run time. The distributions
+        themselves are never clipped. With `abs_flux_clip`, the flux of the
+        optimized reaction may exceed the reported magnitude.
+    abs_flux_clip : float, optional
+        Clip the reported bounds to the interval from ``-abs_flux_clip`` to
+        ``abs_flux_clip`` without changing the model bounds. A finite value
+        greater than `model.tolerance` allows the search to stop once a
+        reaction reaches that magnitude (default None).
 
     Returns
     -------
@@ -477,6 +472,12 @@ def flux_variability_analysis(
         distributions for all reactions as columns. Unrequested directions
         have no corresponding row in these DataFrames.
 
+    Raises
+    ------
+    cobra.exceptions.OptimizationError
+        If an optimization fails, for example because the loopless
+        constraints make the model infeasible.
+
     Notes
     -----
     This implements the fast version as described in [1]_. Please note that
@@ -485,8 +486,7 @@ def flux_variability_analysis(
     individually and a single minimal flux might require all others to be
     sub-optimal.
 
-    Using the loopless option will lead to a significant increase in
-    computation time (about a factor of 100 for large models).
+    Loopless analysis can substantially increase computation time.
 
     If `loopless` is set to "potentials" or "fastSNP", the optimal loopless
     flux bounds will be found by adding loopless constraints to the model.
@@ -533,9 +533,11 @@ def flux_variability_analysis(
             "'fastSNP' or 'cycleFreeFlux'."
         )
 
-    if abs_flux_clip is not None and abs_flux_clip <= model.tolerance:
+    if abs_flux_clip is not None and (
+        not np.isfinite(abs_flux_clip) or abs_flux_clip <= model.tolerance
+    ):
         raise ValueError(
-            "The `abs_flux_clip` argument must be bigger than `model.tolerance`."
+            "`abs_flux_clip` must be finite and greater than `model.tolerance`."
         )
 
     reaction_ids, requested = _parse_reaction_requests(model, reaction_list)

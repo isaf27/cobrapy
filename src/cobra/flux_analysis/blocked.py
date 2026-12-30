@@ -1,11 +1,11 @@
 """Provide a function to find blocked reactions in a model."""
 
 import logging
+from math import isfinite
 from typing import TYPE_CHECKING, List, Optional, Union
 
 from ..core import get_solution
 from .helpers import normalize_cutoff
-from .variability import flux_variability_analysis
 
 
 if TYPE_CHECKING:
@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_CUTOFF_FACTOR = 10
 
 
 class BlockedReactionsResult(List[str]):
@@ -40,8 +41,8 @@ class BlockedReactionsResult(List[str]):
 
 def _warn_near_zero_cutoff_fluxes(flux_span: "DataFrame", zero_cutoff: float) -> None:
     """Warn if FVA results are close to the blocked reaction cutoff."""
-    lower_bound = 0.1 * zero_cutoff
-    upper_bound = 10 * zero_cutoff
+    lower_bound = zero_cutoff / _CUTOFF_FACTOR
+    upper_bound = _CUTOFF_FACTOR * zero_cutoff
 
     closest_below = None
     closest_above = None
@@ -80,17 +81,17 @@ def _warn_near_zero_cutoff_fluxes(flux_span: "DataFrame", zero_cutoff: float) ->
 def find_blocked_reactions(
     model: "Model",
     reaction_list: Optional[List[Union["Reaction", str]]] = None,
-    loopless: Optional[str] = None,
     zero_cutoff: Optional[float] = None,
     open_exchanges: bool = False,
-    abs_flux_clip: Optional[float] = 0.1,
     processes: Optional[int] = None,
+    loopless: Optional[str] = None,
+    abs_flux_clip: Optional[float] = 0.1,
 ) -> "BlockedReactionsResult":
-    """Find reactions that cannot carry any flux.
+    """Find reactions that cannot carry flux in one or both directions.
 
-    The question whether or not a reaction is blocked is highly dependent
-    on the current exchange reaction settings for a COBRA model. Hence an
-    argument is provided to open all exchange reactions.
+    A direction is blocked if the largest attainable flux in that direction
+    is below `zero_cutoff`. The search uses the exchange bounds of the model
+    unless `open_exchanges` is set. It does not impose an objective bound.
 
     Parameters
     ----------
@@ -99,44 +100,43 @@ def find_blocked_reactions(
     reaction_list : list of cobra.Reaction or str, optional
         List of reactions to consider, the default includes all model
         reactions (default None).
-    loopless : str, "fastSNP" or "potentials", optional
-        If set, a reaction also counts as blocked if it can only carry flux
-        in a loop. The value selects the loopless method of
-        :func:`flux_variability_analysis` (default None).
     zero_cutoff : float, optional
-        Flux value which is considered to effectively be zero. The default
-        is set to use `model.tolerance` (default None).
+        Minimum flux magnitude considered active (default `model.tolerance`).
     open_exchanges : bool, optional
-        Whether or not to open all exchange reactions to very high flux
-        ranges (default False).
-    abs_flux_clip : float, optional
-        Flux bounds are only determined up to this absolute value, which
-        must not be smaller than `zero_cutoff`, see
-        :func:`flux_variability_analysis` (default 0.1).
+        Allow uptake and secretion through all exchanges (default False).
+        Sink and demand reactions keep their bounds.
     processes : int, optional
-        The number of parallel processes to run. Can speed up the
-        computations if the number of reactions is large. If not explicitly
-        passed, it will be set from the global configuration singleton
-        (default None).
+        Number of processes for FVA. Defaults to the global configuration.
+    loopless : str, "fastSNP" or "potentials", optional
+        Exclude internal cycles using the selected loopless formulation.
+        A direction that can carry flux only in a cycle then counts as
+        blocked (default None).
+    abs_flux_clip : float, optional
+        Limit the flux bounds computed internally by FVA to this magnitude
+        (default 0.1). Must be at least `zero_cutoff` and greater than
+        `model.tolerance`. Pass None to compute the full bounds.
 
     Returns
     -------
     BlockedReactionsResult
-        A list of fully blocked reaction identifiers. Also has a
-        ``forward_blocked`` attribute with reactions that cannot carry
-        positive flux and a ``reverse_blocked`` attribute with reactions
-        that cannot carry negative flux.
+        A list of reaction IDs blocked in both directions, in the order
+        requested. The attributes ``forward_blocked`` and ``reverse_blocked``
+        list the IDs blocked in each direction.
+
+    Raises
+    ------
+    cobra.exceptions.Infeasible
+        If there is no feasible flux distribution under the chosen constraints.
 
     Notes
     -----
-    Sink and demand reactions are left untouched. Please modify them manually.
-
-    The result can be highly sensitive to ``zero_cutoff``. When exploring an
-    appropriate cutoff, call :func:`flux_variability_analysis` directly once
-    with the desired ``abs_flux_clip`` and analyze the returned flux bounds
-    later.
-
+    To compare several cutoffs, run :func:`flux_variability_analysis` once
+    with `fraction_of_optimum=None` and compare the resulting bounds with
+    each cutoff. Choose a clip at least as large as the largest cutoff.
     """
+    # variability also re-exports this function for existing callers.
+    from .variability import flux_variability_analysis
+
     if loopless not in (None, "potentials", "fastSNP"):
         raise ValueError(
             "The `loopless` argument must be either None, 'potentials', "
@@ -145,6 +145,8 @@ def find_blocked_reactions(
 
     zero_cutoff = normalize_cutoff(model, zero_cutoff)
 
+    if not isfinite(zero_cutoff):
+        raise ValueError("`zero_cutoff` must be finite.")
     if abs_flux_clip is not None and abs_flux_clip < zero_cutoff:
         raise ValueError(
             "The `abs_flux_clip` argument must not be smaller than `zero_cutoff`."
@@ -152,9 +154,10 @@ def find_blocked_reactions(
 
     with model:
         if open_exchanges:
-            max_bound = max(
-                1000.0, max(max(abs(b) for b in r.bounds) for r in model.reactions)
+            finite_bounds = (
+                abs(b) for r in model.reactions for b in r.bounds if isfinite(b)
             )
+            max_bound = max(1000.0, max(finite_bounds, default=0.0))
             for reaction in model.exchanges:
                 reaction.bounds = (
                     min(reaction.lower_bound, -max_bound),
@@ -167,21 +170,18 @@ def find_blocked_reactions(
             reaction_list = model.reactions.get_by_any(reaction_list)
         reaction_ids = list(dict.fromkeys(reaction.id for reaction in reaction_list))
 
-        model.slim_optimize(
-            error_value=None,
-            message="There is no optimal solution for the chosen objective!",
-        )
         if loopless is None:
-            # A direction that clearly carries flux in this solution is not
-            # blocked, so only the other directions need to be checked. With
-            # `loopless`, the flux could be part of a loop and proves nothing.
+            model.slim_optimize(error_value=None)
             solution = get_solution(model, reactions=reaction_list)
-            clear_flux = zero_cutoff if abs_flux_clip is None else 10 * abs_flux_clip
+            # Skip directions already carrying flux beyond the range checked
+            # by the cutoff warning. A cyclic flux provides no such evidence
+            # for a loopless analysis.
+            clear_flux = _CUTOFF_FACTOR * zero_cutoff
             forward_unknown = solution.fluxes[
-                solution.fluxes < clear_flux
+                solution.fluxes <= clear_flux
             ].index.tolist()
             reverse_unknown = solution.fluxes[
-                solution.fluxes > -clear_flux
+                solution.fluxes >= -clear_flux
             ].index.tolist()
             reaction_list = [
                 (reaction_id, "maximum") for reaction_id in forward_unknown

@@ -3,6 +3,7 @@
 from ast import NodeTransformer
 from functools import partial
 from itertools import chain
+from math import isfinite
 from typing import TYPE_CHECKING, Dict
 
 from cobra.util import get_context
@@ -95,7 +96,11 @@ def escape_ID(model: "Model") -> None:
 
 
 def clip_reaction_bounds(model: "Model", max_bound: float) -> None:
-    """Clip all reaction bounds to the interval [-max_bound, max_bound].
+    """Clip each reaction bound in the model to [-max_bound, max_bound].
+
+    This modifies the model in place. If both bounds lie above the interval,
+    the flux is fixed to `max_bound`. If both are below it, the flux is fixed
+    to `-max_bound`. Use a model context to make the change temporary.
 
     Parameters
     ----------
@@ -105,8 +110,8 @@ def clip_reaction_bounds(model: "Model", max_bound: float) -> None:
         The maximum absolute lower or upper bound.
 
     """
-    if max_bound < 0:
-        raise ValueError("max_bound must be non-negative.")
+    if not isfinite(max_bound) or max_bound < 0:
+        raise ValueError("max_bound must be finite and non-negative.")
 
     for reaction in model.reactions:
         lower_bound = min(max(reaction.lower_bound, -max_bound), max_bound)

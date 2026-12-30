@@ -620,3 +620,29 @@ def test_fva_forced_cycle(
             processes=1,
         )
     assert model.slim_optimize(error_value=None) == pytest.approx(999)
+
+
+def test_fva_positional_arguments(model: Model) -> None:
+    """The sixth and seventh positional arguments are processes and all_fluxes."""
+    bounds, fluxes = flux_variability_analysis(model, ["FUM"], None, 1, None, 1, True)
+    assert bounds.at["FUM", "maximum"] == pytest.approx(
+        fluxes["maximum"].at["FUM", "FUM"]
+    )
+
+
+@pytest.mark.parametrize("clip", [float("inf"), float("nan")])
+def test_fva_nonfinite_clip(model: Model, clip: float) -> None:
+    """A clip must give a finite stopping point."""
+    with pytest.raises(ValueError, match="abs_flux_clip"):
+        flux_variability_analysis(model, abs_flux_clip=clip)
+
+
+def test_fva_duplicate_requests(model: Model) -> None:
+    """Combine duplicate directions and preserve the first occurrence of each ID."""
+    result = flux_variability_analysis(
+        model,
+        [("FUM", "MAX"), "FRD7", (model.reactions.FUM, "min"), "FUM"],
+        processes=1,
+    )
+    assert list(result.index) == ["FUM", "FRD7"]
+    assert result.notna().all().all()

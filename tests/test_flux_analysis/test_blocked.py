@@ -104,3 +104,28 @@ def test_find_blocked_reactions_forced_cycle(
     with pytest.raises(Infeasible):
         find_blocked_reactions(ll_test_model, loopless=loopless, processes=1)
     assert ll_test_model.slim_optimize(error_value=None) == pytest.approx(999)
+
+
+def test_blocked_original_import_and_arguments(model: Model) -> None:
+    """The original module and positional calling convention still work."""
+    from cobra.flux_analysis.variability import find_blocked_reactions as find_blocked
+
+    result = find_blocked(model, model.reactions[40:46], 1e-5, False, 1)
+    assert result == ["FRUpts2"]
+
+
+@pytest.mark.parametrize("clip", [None, 0.1])
+def test_blocked_at_cutoff(ll_test_model: Model, clip) -> None:
+    """A flux equal to the cutoff counts as active in its own direction."""
+    ll_test_model.reactions.v1.upper_bound = 0.1
+    ll_test_model.reactions.v2 *= -1
+    result = find_blocked_reactions(
+        ll_test_model,
+        ["v2", "v1", "v2"],
+        zero_cutoff=0.1,
+        abs_flux_clip=clip,
+        processes=1,
+    )
+    assert result == []
+    assert result.forward_blocked == ["v2"]
+    assert result.reverse_blocked == ["v1"]

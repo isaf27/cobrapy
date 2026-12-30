@@ -64,7 +64,7 @@ def find_cyclic_reactions(
     method: str = "optimized",
     required_stop_checks_num: int = 3,
 ) -> Tuple[List[str], List[Tuple[bool, bool]]]:
-    """Find reactions, that can be in a loop in a steady state flux distribution.
+    """Find internal reactions and directions that can participate in cycles.
 
     Parameters
     ----------
@@ -82,8 +82,8 @@ def find_cyclic_reactions(
         See notes for details.
     required_stop_checks_num : int, optional
         This parameter is used only for the "optimized" method.
-        The number of random checks to pass to prove that all cyclic
-        reactions were found. (default is 3).
+        Number of consecutive random checks that must find no additional
+        cyclic reactions before the search stops (default 3).
 
     Returns
     -------
@@ -95,27 +95,24 @@ def find_cyclic_reactions(
 
     Notes
     -----
-    This function considers only the stoichiometric matrix and reaction directions.
-    Any other constraints present in the model are ignored.
-    * If a reaction is identified as cyclic, there may still be no feasible loop
-      when taking into account all bounds and additional constraints.
-    * However, if a reaction is identified as non-cyclic, it cannot participate
-      in any loop in a steady-state flux distribution.
+    The search uses stoichiometry and the allowed flux directions. It ignores
+    flux magnitudes and additional constraints, so a detected cycle need not
+    be feasible in the full model.
 
-    The "basic" method for each reaction and direction checks if it can be a part of
-    a loop by optimizing linear programming problem.
-
-    The "optimized" method uses a faster randomized approach to firstly find all
-    reactions that can be part of a loop and then checks their directions. This method
-    usually works at least 2 times faster than the "basic" method.
-    The `required_stop_checks_num` parameter is used to descrease the probability
-    of missing some cyclic reactions.
+    The "basic" method optimizes each allowed direction separately. The
+    "optimized" method first searches for cyclic reactions with random
+    linear objectives, then checks the remaining directions of the reactions
+    it found. Increasing `required_stop_checks_num` reduces the chance of
+    missing a reaction.
     """
 
     if method not in ["optimized", "basic"]:
         raise ValueError(
             "The `method` parameter must be either 'optimized' or 'basic'."
         )
+
+    if not np.isfinite(bound) or bound <= 0:
+        raise ValueError("The `bound` parameter must be positive and finite.")
 
     if required_stop_checks_num < 1:
         raise ValueError(
@@ -165,7 +162,7 @@ def find_cyclic_reactions(
                 lp.objective.direction = dir
                 lp.optimize()
 
-                sutil.check_solver_status(lp.status)
+                sutil.check_solver_status(lp.status, raise_error=True)
 
                 remove_coef = {}
                 for i in range(n):
@@ -209,7 +206,7 @@ def find_cyclic_reactions(
             )
 
             lp.optimize()
-            sutil.check_solver_status(lp.status)
+            sutil.check_solver_status(lp.status, raise_error=True)
 
             if lp.objective.value > zero_cutoff:
                 if dir == "max":
