@@ -13,7 +13,7 @@
 
 ## Fixes
 
-- With `loopless="fastSNP"`, FVA could set bounds that no loopless solution could satisfy. FVA now excludes cycles when it computes the optimum for `fraction_of_optimum` and the minimum total flux for `pfba_factor`.
+- With `loopless="fastSNP"`, `flux_variability_analysis` could use a solution with internal cycles to set a bound on the model objective or total flux. That bound could rule out all loopless solutions. The function now excludes internal cycles when it computes the optimal objective value for `fraction_of_optimum` and the minimum total flux for `pfba_factor`.
 - Loopless FVA now checks whether removing a cycle could violate other constraints. This fixes incorrect flux bounds for reactions outside the cycle.
 - `find_blocked_reactions` no longer sets a bound of zero on the model objective.
 - To improve numerical stability, `find_cyclic_reactions` now uses a default search bound of 1,000 instead of 10,000.
